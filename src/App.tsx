@@ -2002,6 +2002,7 @@ export default function App() {
         <StudioChatModal
           currentUser={currentUser}
           users={users}
+          attendanceLogs={attendanceLogs}
           messages={chatMessages}
           onlineUsers={onlineChatUsers}
           connectionError={!supabaseStatus.connected ? (supabaseStatus.message || 'Cannot reach cloud database') : null}

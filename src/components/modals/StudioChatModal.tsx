@@ -1,11 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ChatMessage, User } from '../../types.ts';
-import { getLastNDaysStudioDates, getTodayDateString } from '../../utils/storage.ts';
+import { AttendanceLog, ChatMessage, User } from '../../types.ts';
+import { findActiveOrTodayLog, getLastNDaysStudioDates, getTodayDateString } from '../../utils/storage.ts';
 import { StudioChatPresenceUser } from '../../utils/supabase.ts';
 
 interface StudioChatModalProps {
   currentUser: User;
   users: User[];
+  attendanceLogs: AttendanceLog[];
   messages: ChatMessage[];
   onlineUsers: StudioChatPresenceUser[];
   connectionError?: string | null;
@@ -43,6 +44,7 @@ function getDateHeading(dateStr: string, fallbackLabel: string): string {
 export const StudioChatModal: React.FC<StudioChatModalProps> = ({
   currentUser,
   users,
+  attendanceLogs,
   messages,
   onlineUsers,
   connectionError,
@@ -109,10 +111,23 @@ export const StudioChatModal: React.FC<StudioChatModalProps> = ({
   };
 
   const onlineIds = useMemo(() => {
-    const set = new Set(onlineUsers.map((u) => u.id));
-    set.add(currentUser.id);
+    const today = getTodayDateString();
+    const presenceIds = new Set(onlineUsers.map((u) => u.id));
+    const set = new Set<string>();
+
+    users.forEach((u) => {
+      const log = findActiveOrTodayLog(attendanceLogs, u.id, today);
+      if (log?.isCheckedIn) {
+        // Every Checked-In (Active) employee is shown Online in Studio Chat
+        set.add(u.id);
+      } else if (u.isBoss && (presenceIds.has(u.id) || currentUser.id === u.id)) {
+        // Boss appears Online whenever active in the portal
+        set.add(u.id);
+      }
+    });
+
     return set;
-  }, [onlineUsers, currentUser.id]);
+  }, [users, attendanceLogs, onlineUsers, currentUser.id]);
 
   const { onlineMembers, offlineMembers } = useMemo(() => {
     const q = memberQuery.trim().toLowerCase();
@@ -137,7 +152,7 @@ export const StudioChatModal: React.FC<StudioChatModalProps> = ({
     return { onlineMembers: online, offlineMembers: offline };
   }, [users, memberQuery, onlineIds, currentUser.id]);
 
-  const onlineCount = Math.max(1, users.filter((u) => onlineIds.has(u.id)).length);
+  const onlineCount = users.filter((u) => onlineIds.has(u.id)).length;
 
   const renderMemberRow = (member: User, isOnline: boolean) => {
     const isSelf = member.id === currentUser.id;
@@ -294,7 +309,11 @@ export const StudioChatModal: React.FC<StudioChatModalProps> = ({
               >
                 {(currentUser.name || '?').charAt(0).toUpperCase()}
               </div>
-              <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-500 ring-2 ring-white"></span>
+              <span
+                className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full ring-2 ring-white ${
+                  onlineIds.has(currentUser.id) ? 'bg-emerald-500' : 'bg-slate-300'
+                }`}
+              ></span>
             </div>
             <div className="min-w-0 flex-1">
               <div className="text-xs font-bold text-slate-900 truncate">{currentUser.name}</div>
