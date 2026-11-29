@@ -262,6 +262,7 @@ export default function App() {
   const pendingWorkLocationRef = useRef<
     Map<string, { empId: string; date: string; loginTime: string; location: WorkLocation; savedAt: number }>
   >(new Map());
+  const lastAutoLocSyncRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
   const pendingChatMessagesRef = useRef<Map<string, ChatMessage>>(new Map());
   const chatMessagesRef = useRef<ChatMessage[]>(chatMessages);
 
@@ -871,6 +872,26 @@ export default function App() {
             [`${wl.empId}__${wl.date}`]: wl.location
           }
         }));
+      },
+      () => {
+        if (!currentUser.isBoss && activeSessionLocation) {
+          const today = getTodayDateString();
+          const loginTime = formatTime12h(new Date());
+          channel
+            .send({
+              type: 'broadcast',
+              event: 'studio:work_location',
+              payload: {
+                empId: currentUser.id,
+                date: today,
+                loginTime,
+                location: activeSessionLocation
+              }
+            })
+            .catch(() => {
+              // ignore broadcast error
+            });
+        }
       }
     );
 
@@ -882,7 +903,72 @@ export default function App() {
         chatChannelRef.current = null;
       }
     };
-  }, [currentUser?.id, currentUser?.name, currentUser?.role, currentUser?.isBoss]);
+  }, [currentUser?.id, currentUser?.name, currentUser?.role, currentUser?.isBoss, activeSessionLocation]);
+
+  // Self-healing work location sync: if an employee's PC is logged in as From Office / From Home
+  // but Supabase still has an older location for today, automatically push & broadcast the active location
+  useEffect(() => {
+    if (!currentUser || currentUser.isBoss || !activeSessionLocation) return;
+    const today = currentDateStr;
+    const dateKey = `${currentUser.id}__${today}`;
+    const storedDateLoc = workLocations.byDate?.[dateKey];
+    const storedLatest = workLocations.latestByEmp?.[currentUser.id];
+    const isAlreadyMatched =
+      storedDateLoc === activeSessionLocation &&
+      storedLatest?.location === activeSessionLocation &&
+      storedLatest?.date === today;
+    if (isAlreadyMatched) return;
+
+    const nowMs = Date.now();
+    const syncSig = `${dateKey}:${activeSessionLocation}`;
+    if (lastAutoLocSyncRef.current.key === syncSig && nowMs - lastAutoLocSyncRef.current.at < 8000) {
+      return;
+    }
+    lastAutoLocSyncRef.current = { key: syncSig, at: nowMs };
+
+    const loginTime = formatTime12h(new Date());
+    const nextStore: WorkLocationStore = {
+      latestByEmp: {
+        ...workLocations.latestByEmp,
+        [currentUser.id]: { location: activeSessionLocation, loginTime, date: today }
+      },
+      byDate: {
+        ...workLocations.byDate,
+        [dateKey]: activeSessionLocation
+      }
+    };
+    pendingWorkLocationRef.current.set(dateKey, {
+      empId: currentUser.id,
+      date: today,
+      loginTime,
+      location: activeSessionLocation,
+      savedAt: nowMs
+    });
+    setWorkLocations(nextStore);
+
+    if (chatChannelRef.current) {
+      chatChannelRef.current
+        .send({
+          type: 'broadcast',
+          event: 'studio:work_location',
+          payload: {
+            empId: currentUser.id,
+            date: today,
+            loginTime,
+            location: activeSessionLocation
+          }
+        })
+        .catch(() => {
+          // ignore broadcast error
+        });
+    }
+
+    upsertEmployeeWorkLocationInSupabase(currentUser.id, today, loginTime, activeSessionLocation, nextStore, 3)
+      .then((merged) => setWorkLocations(merged))
+      .catch(() => {
+        // will retry on next sync if offline
+      });
+  }, [currentUser?.id, currentUser?.isBoss, activeSessionLocation, currentDateStr, workLocations]);
 
   // 9-Hour Office Auto Check-Out & Auto System Logout Watcher
   useEffect(() => {
@@ -1446,7 +1532,8 @@ export default function App() {
           ? {
               ...s,
               checkOutTime: timeStr,
-              minutes: sessionMins
+              minutes: sessionMins,
+              location: todayLoc
             }
           : s
       );

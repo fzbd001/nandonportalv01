@@ -828,7 +828,8 @@ export function subscribeToStudioChatChannel(
   _onRemoteHistoryUpdate: (messages: ChatMessage[]) => void,
   onOnlineUsersChange: (users: StudioChatPresenceUser[]) => void,
   onAttendanceBroadcast?: (payload: StudioAttendanceBroadcastPayload) => void,
-  onWorkLocationBroadcast?: (payload: StudioWorkLocationBroadcastPayload) => void
+  onWorkLocationBroadcast?: (payload: StudioWorkLocationBroadcastPayload) => void,
+  onSubscribed?: () => void
 ): RealtimeChannel {
   const channel = supabase.channel('nandan-studio-chat-room', {
     config: {
@@ -895,6 +896,9 @@ export function subscribeToStudioChatChannel(
           });
         } catch {
           // ignore presence track error
+        }
+        if (onSubscribed) {
+          onSubscribed();
         }
       }
     });

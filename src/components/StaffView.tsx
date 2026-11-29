@@ -278,14 +278,6 @@ export const StaffView: React.FC<StaffViewProps> = ({
             )}
           </div>
         )}
-        {!currentUser.isBoss && effectiveLocation === 'Office' && isCheckedIn && todayMeta?.reCheckInAllowed && (
-          <div className="p-3 rounded-2xl bg-emerald-50/90 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center gap-2.5">
-            <i className="fa-solid fa-unlock-keyhole text-emerald-600 flex-shrink-0"></i>
-            <span>
-              <strong>Boss Approved — Shift Resumed{todayMeta.reCheckInGrantedAt ? ` (${todayMeta.reCheckInGrantedAt})` : ''}:</strong> You are back in Checked-In status automatically. No need to Check In again — today&apos;s total time is being added together. Click Check Out when your office time ends.
-            </span>
-          </div>
-        )}
         {!currentUser.isBoss && effectiveLocation === 'Office' && isCheckedIn && !todayMeta?.reCheckInAllowed && (
           <div className="px-3.5 py-2 rounded-2xl bg-slate-50/90 border border-slate-200/80 text-slate-600 text-[11px] font-semibold flex items-center gap-2">
             <i className="fa-regular fa-clock text-rose-500"></i>
