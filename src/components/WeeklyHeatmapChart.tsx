@@ -126,7 +126,7 @@ export const WeeklyHeatmapChart: React.FC<WeeklyHeatmapChartProps> = ({
   // Helper for Heatmap Cell intensity styling
   const getCellIntensityClass = (minutes: number, isCheckedIn: boolean) => {
     if (isCheckedIn) {
-      return 'bg-emerald-500 text-white font-bold ring-2 ring-emerald-200 shadow-sm animate-pulse';
+      return 'bg-emerald-500 text-white font-bold ring-2 ring-emerald-200 shadow-sm';
     }
     if (minutes <= 0) {
       return 'bg-slate-100/80 text-slate-400 border border-slate-200/60 hover:bg-slate-200/70';
@@ -431,7 +431,7 @@ export const WeeklyHeatmapChart: React.FC<WeeklyHeatmapChartProps> = ({
                 <span
                   className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
                     hoveredCell.status === 'On Active Duty'
-                      ? 'bg-emerald-500 text-white animate-pulse'
+                      ? 'bg-emerald-500 text-white'
                       : hoveredCell.status === 'Completed Shift'
                       ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
                       : 'bg-slate-800 text-slate-400'
@@ -508,7 +508,7 @@ export const WeeklyHeatmapChart: React.FC<WeeklyHeatmapChartProps> = ({
                     if (active && payload && payload.length) {
                       const data = payload[0].payload;
                       return (
-                        <div className="bg-slate-900/95 backdrop-blur-md text-white p-3.5 rounded-2xl shadow-xl border border-slate-800 text-xs flex flex-col gap-1.5 min-w-[200px]">
+                        <div className="bg-slate-900 text-white p-3.5 rounded-2xl shadow-xl border border-slate-800 text-xs flex flex-col gap-1.5 min-w-[200px]">
                           <div className="flex items-center justify-between border-b border-slate-800 pb-1.5">
                             <span className="font-extrabold text-rose-400">{data.fullDay}</span>
                             {data.isToday && (
@@ -584,7 +584,7 @@ export const WeeklyHeatmapChart: React.FC<WeeklyHeatmapChartProps> = ({
                     if (active && payload && payload.length) {
                       const data = payload[0].payload;
                       return (
-                        <div className="bg-slate-900/95 backdrop-blur-md text-white p-3.5 rounded-2xl shadow-xl border border-slate-800 text-xs flex flex-col gap-2 min-w-[210px]">
+                        <div className="bg-slate-900 text-white p-3.5 rounded-2xl shadow-xl border border-slate-800 text-xs flex flex-col gap-2 min-w-[210px]">
                           <div className="font-extrabold text-rose-400 border-b border-slate-800 pb-1">
                             {data.fullDay}
                           </div>

@@ -111,15 +111,15 @@ export const StaffView: React.FC<StaffViewProps> = ({
       const totalMins = priorMins + currentSessionMins;
       const hours = Math.floor(totalMins / 60);
       const remMins = totalMins % 60;
-      if (hours > 0) {
-        setActiveDurationText(`${hours}h ${String(remMins).padStart(2, '0')}m active duty`);
-      } else {
-        setActiveDurationText(`${remMins} min active duty`);
-      }
+      const nextText =
+        hours > 0
+          ? `${hours}h ${String(remMins).padStart(2, '0')}m active duty`
+          : `${remMins} min active duty`;
+      setActiveDurationText((prev) => (prev === nextText ? prev : nextText));
     };
 
     updateTimer();
-    const interval = setInterval(updateTimer, 1000);
+    const interval = setInterval(updateTimer, 15000);
     return () => clearInterval(interval);
   }, [isCheckedIn, todayLog]);
 

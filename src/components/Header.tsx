@@ -21,6 +21,21 @@ interface HeaderProps {
   onNotificationClick: (item: NotificationItem) => void;
 }
 
+const StudioClock: React.FC = React.memo(() => {
+  const [clockString, setClockString] = useState(() => formatStudioClockHeader(new Date()));
+
+  useEffect(() => {
+    const update = () => {
+      const next = formatStudioClockHeader(new Date());
+      setClockString((prev) => (prev === next ? prev : next));
+    };
+    const interval = window.setInterval(update, 1000);
+    return () => window.clearInterval(interval);
+  }, []);
+
+  return <span className="font-mono tabular-nums">{clockString}</span>;
+});
+
 export const Header: React.FC<HeaderProps> = ({
   currentUser,
   currentViewMode,
@@ -39,18 +54,8 @@ export const Header: React.FC<HeaderProps> = ({
   onMarkSingleRead,
   onNotificationClick
 }) => {
-  const [clockString, setClockString] = useState('');
   const [isNotifOpen, setIsNotifOpen] = useState(false);
   const [isProfileOpen, setIsProfileOpen] = useState(false);
-
-  useEffect(() => {
-    const update = () => {
-      setClockString(formatStudioClockHeader(new Date()));
-    };
-    update();
-    const interval = setInterval(update, 1000);
-    return () => clearInterval(interval);
-  }, []);
 
   // Close dropdowns on outside click
   useEffect(() => {
@@ -101,9 +106,9 @@ export const Header: React.FC<HeaderProps> = ({
       </div>
 
       {/* Live Studio Clock Pill */}
-      <div className="hidden md:flex items-center gap-2.5 px-4 py-2 rounded-full bg-white/70 border border-slate-200/80 shadow-sm text-xs font-semibold text-slate-700">
+      <div className="hidden md:flex items-center gap-2.5 px-4 py-2 rounded-full bg-white border border-slate-200/90 shadow-2xs text-xs font-semibold text-slate-700">
         <i className="fa-regular fa-clock text-rose-500 text-sm"></i>
-        <span>{clockString}</span>
+        <StudioClock />
       </div>
 
 
@@ -176,7 +181,7 @@ export const Header: React.FC<HeaderProps> = ({
 
           {/* Notification Panel Dropdown */}
           {isNotifOpen && (
-            <div className="absolute right-0 mt-2 w-80 sm:w-88 bg-white/95 backdrop-blur-2xl rounded-2xl shadow-2xl border border-slate-100 p-3 z-50 animate-in fade-in zoom-in-95 duration-150">
+            <div className="absolute right-0 mt-2 w-80 sm:w-88 bg-white rounded-2xl shadow-xl border border-slate-200/90 p-3 z-50">
               <div className="flex items-center justify-between pb-2 border-b border-slate-100 mb-2 px-1">
                 <div className="flex items-center gap-1.5">
                   <span className="text-xs font-extrabold text-slate-900">Notifications</span>
@@ -268,7 +273,7 @@ export const Header: React.FC<HeaderProps> = ({
 
           {/* Profile Dropdown */}
           {isProfileOpen && (
-            <div className="absolute right-0 mt-2 w-56 bg-white/95 backdrop-blur-xl rounded-2xl shadow-2xl border border-slate-100 p-2 z-50 animate-in fade-in zoom-in-95 duration-150">
+            <div className="absolute right-0 mt-2 w-56 bg-white rounded-2xl shadow-xl border border-slate-200/90 p-2 z-50">
               <div className="px-3 py-2 border-b border-slate-100">
                 <p className="text-xs font-bold text-slate-900">{currentUser.name}</p>
                 <p className="text-[10px] text-slate-500 font-medium">

@@ -23,7 +23,7 @@ export const DownloadReportModal: React.FC<DownloadReportModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="bg-white/95 backdrop-blur-2xl border border-white/80 max-w-lg w-full rounded-3xl p-6 sm:p-7 flex flex-col shadow-2xl relative"
+        className="bg-white border border-slate-200/90 max-w-lg w-full rounded-3xl p-6 sm:p-7 flex flex-col shadow-2xl relative"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Modal Header */}

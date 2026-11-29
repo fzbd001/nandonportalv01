@@ -49,7 +49,7 @@ export const InspectModal: React.FC<InspectModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="bg-white/95 backdrop-blur-2xl border border-white/80 max-w-2xl w-full rounded-3xl p-6 sm:p-7 flex flex-col shadow-2xl relative max-h-[88vh] overflow-hidden"
+        className="bg-white border border-slate-200/90 max-w-2xl w-full rounded-3xl p-6 sm:p-7 flex flex-col shadow-2xl relative max-h-[88vh] overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Modal Header */}

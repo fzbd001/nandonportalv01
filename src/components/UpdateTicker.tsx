@@ -180,7 +180,7 @@ export const UpdateTicker: React.FC<UpdateTickerProps> = ({
             if (e.target === e.currentTarget) setIsModalOpen(false);
           }}
         >
-          <div className="bg-white/95 backdrop-blur-2xl rounded-3xl w-full max-w-xl p-6 shadow-2xl border border-white flex flex-col max-h-[85vh]">
+          <div className="bg-white rounded-3xl w-full max-w-xl p-6 shadow-2xl border border-slate-200/90 flex flex-col max-h-[85vh]">
             <div className="flex items-start justify-between gap-3 mb-4">
               <div className="flex items-center gap-3">
                 <div className="w-10 h-10 rounded-2xl bg-rose-50 border border-rose-200 text-rose-600 flex items-center justify-center text-base shadow-xs">

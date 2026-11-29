@@ -1,17 +1,35 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { RealtimeChannel } from '@supabase/supabase-js';
 import { Header } from './components/Header.tsx';
 import { UpdateTicker } from './components/UpdateTicker.tsx';
 import { StaffView } from './components/StaffView.tsx';
-import { BossRadarView } from './components/BossRadarView.tsx';
 import { LoginModal } from './components/modals/LoginModal.tsx';
-import { InspectModal } from './components/modals/InspectModal.tsx';
-import { AssignDirectiveModal } from './components/modals/AssignDirectiveModal.tsx';
-import { ProfileEditModal } from './components/modals/ProfileEditModal.tsx';
-import { RegisterUserModal } from './components/modals/RegisterUserModal.tsx';
-import { PermanentLogoModal } from './components/modals/PermanentLogoModal.tsx';
-import { DownloadReportModal } from './components/modals/DownloadReportModal.tsx';
-import { StudioChatModal } from './components/modals/StudioChatModal.tsx';
+
+// Code-split heavy views and on-demand modals so initial startup stays ultra-light
+const BossRadarView = lazy(() =>
+  import('./components/BossRadarView.tsx').then((m) => ({ default: m.BossRadarView }))
+);
+const InspectModal = lazy(() =>
+  import('./components/modals/InspectModal.tsx').then((m) => ({ default: m.InspectModal }))
+);
+const AssignDirectiveModal = lazy(() =>
+  import('./components/modals/AssignDirectiveModal.tsx').then((m) => ({ default: m.AssignDirectiveModal }))
+);
+const ProfileEditModal = lazy(() =>
+  import('./components/modals/ProfileEditModal.tsx').then((m) => ({ default: m.ProfileEditModal }))
+);
+const RegisterUserModal = lazy(() =>
+  import('./components/modals/RegisterUserModal.tsx').then((m) => ({ default: m.RegisterUserModal }))
+);
+const PermanentLogoModal = lazy(() =>
+  import('./components/modals/PermanentLogoModal.tsx').then((m) => ({ default: m.PermanentLogoModal }))
+);
+const DownloadReportModal = lazy(() =>
+  import('./components/modals/DownloadReportModal.tsx').then((m) => ({ default: m.DownloadReportModal }))
+);
+const StudioChatModal = lazy(() =>
+  import('./components/modals/StudioChatModal.tsx').then((m) => ({ default: m.StudioChatModal }))
+);
 import {
   AttendanceLog,
   AttendanceMetaStore,
@@ -73,7 +91,18 @@ import {
   STORAGE_KEYS
 } from './utils/storage.ts';
 import { playChime } from './utils/audio.ts';
-import { executeExportCSV, generateAndPrintPDFReport } from './utils/reportExport.ts';
+
+// Skip local Express /api calls when running on static GitHub Pages so clicks never waste 404 requests
+const isStaticHosting =
+  typeof window !== 'undefined' &&
+  (window.location.hostname.endsWith('github.io') || window.location.protocol === 'file:');
+
+function syncLocalExpressApi(url: string, init?: RequestInit): void {
+  if (isStaticHosting) return;
+  fetch(url, init).catch(() => {
+    // offline/local fallback
+  });
+}
 
 export default function App() {
   const [users, setUsers] = useState<User[]>(() => {
@@ -709,9 +738,10 @@ export default function App() {
     };
   }, []);
 
-  // Sync to localStorage (quota-safe so full storage never breaks live updates)
+  // Debounced, quota-safe localStorage sync so heavy JSON.stringify never blocks button clicks
   useEffect(() => {
-    safeSetStorage(STORAGE_KEYS.USERS, JSON.stringify(users));
+    const id = window.setTimeout(() => safeSetStorage(STORAGE_KEYS.USERS, JSON.stringify(users)), 180);
+    return () => window.clearTimeout(id);
   }, [users]);
 
   useEffect(() => {
@@ -728,31 +758,38 @@ export default function App() {
   }, [currentUser]);
 
   useEffect(() => {
-    safeSetStorage(STORAGE_KEYS.ATTENDANCE, JSON.stringify(attendanceLogs));
+    const id = window.setTimeout(() => safeSetStorage(STORAGE_KEYS.ATTENDANCE, JSON.stringify(attendanceLogs)), 200);
+    return () => window.clearTimeout(id);
   }, [attendanceLogs]);
 
   useEffect(() => {
-    safeSetStorage(STORAGE_KEYS.DELIVERABLES, JSON.stringify(deliverables));
+    const id = window.setTimeout(() => safeSetStorage(STORAGE_KEYS.DELIVERABLES, JSON.stringify(deliverables)), 200);
+    return () => window.clearTimeout(id);
   }, [deliverables]);
 
   useEffect(() => {
-    safeSetStorage(STORAGE_KEYS.READ_NOTIFS, JSON.stringify(readNotifIds));
+    const id = window.setTimeout(() => safeSetStorage(STORAGE_KEYS.READ_NOTIFS, JSON.stringify(readNotifIds)), 180);
+    return () => window.clearTimeout(id);
   }, [readNotifIds]);
 
   useEffect(() => {
-    safeSetStorage(STORAGE_KEYS.WORK_LOCATIONS, JSON.stringify(workLocations));
+    const id = window.setTimeout(() => safeSetStorage(STORAGE_KEYS.WORK_LOCATIONS, JSON.stringify(workLocations)), 180);
+    return () => window.clearTimeout(id);
   }, [workLocations]);
 
   useEffect(() => {
-    safeSetStorage(STORAGE_KEYS.ATTENDANCE_META, JSON.stringify(attendanceMeta));
+    const id = window.setTimeout(() => safeSetStorage(STORAGE_KEYS.ATTENDANCE_META, JSON.stringify(attendanceMeta)), 200);
+    return () => window.clearTimeout(id);
   }, [attendanceMeta]);
 
   useEffect(() => {
-    safeSetStorage(STORAGE_KEYS.CHAT_MESSAGES, JSON.stringify(chatMessages));
+    const id = window.setTimeout(() => safeSetStorage(STORAGE_KEYS.CHAT_MESSAGES, JSON.stringify(chatMessages)), 200);
+    return () => window.clearTimeout(id);
   }, [chatMessages]);
 
   useEffect(() => {
-    safeSetStorage(STORAGE_KEYS.CHAT_LAST_READ, JSON.stringify(chatLastReadByUser));
+    const id = window.setTimeout(() => safeSetStorage(STORAGE_KEYS.CHAT_LAST_READ, JSON.stringify(chatLastReadByUser)), 180);
+    return () => window.clearTimeout(id);
   }, [chatLastReadByUser]);
 
   // Real-time WebSocket subscription for Studio Chat (Broadcast + Presence + DB changes)
@@ -1093,12 +1130,10 @@ export default function App() {
           // offline fallback
         });
 
-        fetch('/api/attendance/check-out', {
+        syncLocalExpressApi('/api/attendance/check-out', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ empId: log.empId })
-        }).catch(() => {
-          // offline fallback
         });
 
         if (currentUser && !currentUser.isBoss && currentUser.id === log.empId) {
@@ -1120,7 +1155,7 @@ export default function App() {
     };
 
     enforceOfficeNineHourRule();
-    const timer = setInterval(enforceOfficeNineHourRule, 5000);
+    const timer = setInterval(enforceOfficeNineHourRule, 30000);
     return () => clearInterval(timer);
   }, [attendanceLogs, attendanceMeta, workLocations, users, currentUser, activeSessionLocation]);
 
@@ -1344,12 +1379,10 @@ export default function App() {
         // ignore transient read failure
       });
 
-    fetch('/api/attendance/check-in', {
+    syncLocalExpressApi('/api/attendance/check-in', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ empId })
-    }).catch(() => {
-      // offline fallback
     });
 
     await Promise.allSettled([persistPromise, dedupePromise]);
@@ -1503,16 +1536,12 @@ export default function App() {
       workLocation: pendingWorkLocationOption
     });
 
-    // Node.js Express server sync
-    try {
-      await fetch('/api/attendance/check-in', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ empId: currentUser.id })
-      });
-    } catch {
-      // offline/local mode fallback
-    }
+    // Node.js Express server sync (skipped on static GitHub Pages)
+    syncLocalExpressApi('/api/attendance/check-in', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ empId: currentUser.id })
+    });
   };
 
   const handleCheckOut = async () => {
@@ -1625,16 +1654,12 @@ export default function App() {
       }
     });
 
-    // Node.js Express server sync
-    try {
-      await fetch('/api/attendance/check-out', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ empId: currentUser.id })
-      });
-    } catch {
-      // offline/local mode fallback
-    }
+    // Node.js Express server sync (skipped on static GitHub Pages)
+    syncLocalExpressApi('/api/attendance/check-out', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ empId: currentUser.id })
+    });
   };
 
   // Helper to check if employee deliverables are locked (checked out / not checked in)
@@ -1663,20 +1688,16 @@ export default function App() {
 
     setDeliverables((prev) => [newTask, ...prev]);
     playChime();
-    upsertDeliverableInSupabase(newTask);
+    void upsertDeliverableInSupabase(newTask);
 
-    try {
-      await fetch('/api/deliverables', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(newTask)
-      });
-    } catch {
-      // offline/local mode fallback
-    }
+    syncLocalExpressApi('/api/deliverables', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(newTask)
+    });
   };
 
-  const handleAdjustProgress = async (taskId: string, delta: number) => {
+  const handleAdjustProgress = (taskId: string, delta: number) => {
     if (!isCurrentEmployeeCheckedIn()) return;
     const currentTask = deliverables.find((t) => t.id === taskId);
     if (!currentTask) return;
@@ -1690,18 +1711,14 @@ export default function App() {
     setDeliverables((prev) => prev.map((t) => (t.id === taskId ? targetTask : t)));
     void upsertDeliverableInSupabase(targetTask);
 
-    try {
-      await fetch(`/api/deliverables/${taskId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ progress: nextProg })
-      });
-    } catch {
-      // offline fallback
-    }
+    syncLocalExpressApi(`/api/deliverables/${taskId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ progress: nextProg })
+    });
   };
 
-  const handleToggleCompleted = async (taskId: string) => {
+  const handleToggleCompleted = (taskId: string) => {
     if (!isCurrentEmployeeCheckedIn()) return;
     const currentTask = deliverables.find((t) => t.id === taskId);
     if (!currentTask) return;
@@ -1716,33 +1733,25 @@ export default function App() {
     playChime();
     void upsertDeliverableInSupabase(targetTask);
 
-    try {
-      await fetch(`/api/deliverables/${taskId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ completed: completedVal })
-      });
-    } catch {
-      // offline fallback
-    }
+    syncLocalExpressApi(`/api/deliverables/${taskId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ completed: completedVal })
+    });
   };
 
-  const handleDeleteDeliverable = async (taskId: string) => {
+  const handleDeleteDeliverable = (taskId: string) => {
     if (!isCurrentEmployeeCheckedIn()) return;
     setDeliverables((prev) => prev.filter((t) => t.id !== taskId));
-    deleteDeliverableFromSupabase(taskId);
+    void deleteDeliverableFromSupabase(taskId);
 
-    try {
-      await fetch(`/api/deliverables/${taskId}`, {
-        method: 'DELETE'
-      });
-    } catch {
-      // offline fallback
-    }
+    syncLocalExpressApi(`/api/deliverables/${taskId}`, {
+      method: 'DELETE'
+    });
   };
 
   // Boss Directive handler (supports assigning one or multiple categories at once)
-  const handleAssignDirective = async (
+  const handleAssignDirective = (
     empId: string,
     categories: string[],
     title: string,
@@ -1768,20 +1777,14 @@ export default function App() {
     setDeliverables((prev) => [...newTasks, ...prev]);
     playChime();
 
-    await Promise.all(
-      newTasks.map(async (task) => {
-        upsertDeliverableInSupabase(task);
-        try {
-          await fetch('/api/deliverables', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(task)
-          });
-        } catch {
-          // offline fallback
-        }
-      })
-    );
+    newTasks.forEach((task) => {
+      void upsertDeliverableInSupabase(task);
+      syncLocalExpressApi('/api/deliverables', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(task)
+      });
+    });
   };
 
   // Auth handlers (checks local cache first, then fetches latest cloud roster once if not matched)
@@ -1873,31 +1876,25 @@ export default function App() {
     const nextUser = { ...currentUser, ...updated };
     setCurrentUser(nextUser);
     setUsers((prev) => prev.map((u) => (u.id === currentUser.id ? nextUser : u)));
-    upsertUserInSupabase(nextUser);
+    void upsertUserInSupabase(nextUser);
 
-    try {
-      await fetch(`/api/users/${currentUser.id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(updated)
-      });
-    } catch {
-      // offline fallback
-    }
+    syncLocalExpressApi(`/api/users/${currentUser.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(updated)
+    });
   };
 
   // Register custom user
   const handleRegisterUser = (newUser: User): boolean => {
     setUsers((prev) => [...prev, newUser]);
     playChime();
-    upsertUserInSupabase(newUser);
+    void upsertUserInSupabase(newUser);
 
-    fetch('/api/users', {
+    syncLocalExpressApi('/api/users', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(newUser)
-    }).catch(() => {
-      // offline fallback
     });
 
     return true;
@@ -1913,12 +1910,10 @@ export default function App() {
     playChime();
 
     void upsertUserInSupabase(updatedUser);
-    fetch(`/api/users/${userId}`, {
+    syncLocalExpressApi(`/api/users/${userId}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ password: newPassword })
-    }).catch(() => {
-      // offline fallback
     });
   };
 
@@ -1928,10 +1923,8 @@ export default function App() {
     playChime();
     void deleteUserFromSupabase(userId);
 
-    fetch(`/api/users/${userId}`, {
+    syncLocalExpressApi(`/api/users/${userId}`, {
       method: 'DELETE'
-    }).catch(() => {
-      // offline fallback
     });
   };
 
@@ -2178,13 +2171,11 @@ export default function App() {
       // retried automatically on next 4s/20s sync
     });
 
-    // Express API sync fallback
-    fetch('/api/chat', {
+    // Express API sync fallback (skipped on static GitHub Pages)
+    syncLocalExpressApi('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(newMsg)
-    }).catch(() => {
-      // static / offline fallback
     });
   };
 
@@ -2196,14 +2187,16 @@ export default function App() {
         ).length
       : 0;
 
-  // Export handlers
-  const handleExportCSV = (timeframe: ExportTimeframe, filterMember: string) => {
+  // Export handlers (reportExport loaded on demand only when Boss exports)
+  const handleExportCSV = async (timeframe: ExportTimeframe, filterMember: string) => {
+    const { executeExportCSV } = await import('./utils/reportExport.ts');
     executeExportCSV(users, attendanceLogs, deliverables, filterMember, timeframe, workLocations, attendanceMeta);
     playChime();
     setIsDownloadModalOpen(false);
   };
 
-  const handleDownloadPDF = (timeframe: ExportTimeframe, filterMember: string) => {
+  const handleDownloadPDF = async (timeframe: ExportTimeframe, filterMember: string) => {
+    const { generateAndPrintPDFReport } = await import('./utils/reportExport.ts');
     generateAndPrintPDFReport(users, attendanceLogs, deliverables, filterMember, timeframe, savedLogo, workLocations, attendanceMeta);
     playChime();
     setIsDownloadModalOpen(false);
@@ -2304,10 +2297,6 @@ export default function App() {
 
   return (
     <div className="p-3 sm:p-6 lg:p-8 flex flex-col justify-start items-center relative min-h-screen overflow-x-hidden selection:bg-rose-500 selection:text-white">
-      {/* Ambient Light Orbs */}
-      <div className="ambient-orb orb-1"></div>
-      <div className="ambient-orb orb-2"></div>
-
       {/* Main App Layout when authenticated */}
       {currentUser ? (
         <>
@@ -2356,19 +2345,27 @@ export default function App() {
                 onDeleteDeliverable={handleDeleteDeliverable}
               />
             ) : (
-              <BossRadarView
-                users={users}
-                attendanceLogs={attendanceLogs}
-                deliverables={deliverables}
-                workLocations={workLocations}
-                attendanceMeta={attendanceMeta}
-                onToggleReCheckInPermission={handleToggleReCheckInPermission}
-                onOpenDownloadModal={() => setIsDownloadModalOpen(true)}
-                onOpenAssignModal={() => setIsAssignModalOpen(true)}
-                onOpenTeamIdsModal={() => setIsRegisterModalOpen(true)}
-                onInspectUser={(u) => setInspectingUser(u)}
-                onRefreshLive={() => runCloudSync(false)}
-              />
+              <Suspense
+                fallback={
+                  <div className="glass-panel rounded-3xl p-10 text-center text-xs font-semibold text-slate-400">
+                    Loading Director Console...
+                  </div>
+                }
+              >
+                <BossRadarView
+                  users={users}
+                  attendanceLogs={attendanceLogs}
+                  deliverables={deliverables}
+                  workLocations={workLocations}
+                  attendanceMeta={attendanceMeta}
+                  onToggleReCheckInPermission={handleToggleReCheckInPermission}
+                  onOpenDownloadModal={() => setIsDownloadModalOpen(true)}
+                  onOpenAssignModal={() => setIsAssignModalOpen(true)}
+                  onOpenTeamIdsModal={() => setIsRegisterModalOpen(true)}
+                  onInspectUser={(u) => setInspectingUser(u)}
+                  onRefreshLive={() => runCloudSync(false)}
+                />
+              </Suspense>
             )}
           </main>
         </>
@@ -2382,78 +2379,80 @@ export default function App() {
         />
       )}
 
-      {/* Modals */}
-      {isLogoModalOpen && (
-        <PermanentLogoModal
-          onClose={() => setIsLogoModalOpen(false)}
-          onSaveLogo={handleSaveLogo}
-          onResetLogo={handleResetLogo}
-        />
-      )}
+      {/* Lazy-Loaded Modals */}
+      <Suspense fallback={null}>
+        {isLogoModalOpen && (
+          <PermanentLogoModal
+            onClose={() => setIsLogoModalOpen(false)}
+            onSaveLogo={handleSaveLogo}
+            onResetLogo={handleResetLogo}
+          />
+        )}
 
-      {isProfileModalOpen && currentUser && (
-        <ProfileEditModal
-          currentUser={currentUser}
-          onClose={() => setIsProfileModalOpen(false)}
-          onSave={handleSaveProfile}
-        />
-      )}
+        {isProfileModalOpen && currentUser && (
+          <ProfileEditModal
+            currentUser={currentUser}
+            onClose={() => setIsProfileModalOpen(false)}
+            onSave={handleSaveProfile}
+          />
+        )}
 
-      {isRegisterModalOpen && (
-        <RegisterUserModal
-          users={users}
-          onClose={() => setIsRegisterModalOpen(false)}
-          onRegister={handleRegisterUser}
-          onUpdatePassword={handleUpdateEmployeePassword}
-          onDeleteUser={handleDeleteEmployee}
-        />
-      )}
+        {isRegisterModalOpen && (
+          <RegisterUserModal
+            users={users}
+            onClose={() => setIsRegisterModalOpen(false)}
+            onRegister={handleRegisterUser}
+            onUpdatePassword={handleUpdateEmployeePassword}
+            onDeleteUser={handleDeleteEmployee}
+          />
+        )}
 
-      {isAssignModalOpen && (
-        <AssignDirectiveModal
-          staffList={staffList}
-          onClose={() => setIsAssignModalOpen(false)}
-          onAssign={handleAssignDirective}
-        />
-      )}
+        {isAssignModalOpen && (
+          <AssignDirectiveModal
+            staffList={staffList}
+            onClose={() => setIsAssignModalOpen(false)}
+            onAssign={handleAssignDirective}
+          />
+        )}
 
-      {isDownloadModalOpen && (
-        <DownloadReportModal
-          staffList={staffList}
-          onClose={() => setIsDownloadModalOpen(false)}
-          onExportCSV={handleExportCSV}
-          onDownloadPDF={handleDownloadPDF}
-        />
-      )}
+        {isDownloadModalOpen && (
+          <DownloadReportModal
+            staffList={staffList}
+            onClose={() => setIsDownloadModalOpen(false)}
+            onExportCSV={handleExportCSV}
+            onDownloadPDF={handleDownloadPDF}
+          />
+        )}
 
-      {inspectingUser && (
-        <InspectModal
-          user={inspectingUser}
-          deliverables={deliverables}
-          attendanceLogs={attendanceLogs}
-          workLocations={workLocations}
-          attendanceMeta={attendanceMeta}
-          onToggleReCheckInPermission={handleToggleReCheckInPermission}
-          onClose={() => setInspectingUser(null)}
-        />
-      )}
+        {inspectingUser && (
+          <InspectModal
+            user={inspectingUser}
+            deliverables={deliverables}
+            attendanceLogs={attendanceLogs}
+            workLocations={workLocations}
+            attendanceMeta={attendanceMeta}
+            onToggleReCheckInPermission={handleToggleReCheckInPermission}
+            onClose={() => setInspectingUser(null)}
+          />
+        )}
 
-      {isChatModalOpen && currentUser && (
-        <StudioChatModal
-          currentUser={currentUser}
-          users={users}
-          attendanceLogs={attendanceLogs}
-          messages={chatMessages}
-          onlineUsers={onlineChatUsers}
-          connectionError={null}
-          onRefresh={handleRefreshChat}
-          onSendMessage={handleSendChatMessage}
-          onClose={() => {
-            markChatAsReadForCurrentUser(chatMessages);
-            setIsChatModalOpen(false);
-          }}
-        />
-      )}
+        {isChatModalOpen && currentUser && (
+          <StudioChatModal
+            currentUser={currentUser}
+            users={users}
+            attendanceLogs={attendanceLogs}
+            messages={chatMessages}
+            onlineUsers={onlineChatUsers}
+            connectionError={null}
+            onRefresh={handleRefreshChat}
+            onSendMessage={handleSendChatMessage}
+            onClose={() => {
+              markChatAsReadForCurrentUser(chatMessages);
+              setIsChatModalOpen(false);
+            }}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }

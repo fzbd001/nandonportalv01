@@ -46,7 +46,7 @@ export const AssignDirectiveModal: React.FC<AssignDirectiveModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="bg-white/95 backdrop-blur-2xl max-w-lg w-full rounded-3xl p-5 sm:p-6 flex flex-col shadow-2xl border border-white relative max-h-[92vh] overflow-y-auto"
+        className="bg-white max-w-lg w-full rounded-3xl p-5 sm:p-6 flex flex-col shadow-2xl border border-slate-200/90 relative max-h-[92vh] overflow-y-auto"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
