@@ -281,66 +281,117 @@ export async function upsertAttendanceInSupabase(
 }
 
 /**
- * Fetch deliverables from Supabase
+ * Fetch deliverables from Supabase with retry
  */
-export async function fetchDeliverablesFromSupabase(): Promise<Deliverable[] | null> {
-  try {
-    let { data, error } = await supabase
-      .from('deliverables')
-      .select('*')
-      .order('created_at', { ascending: false })
-      .limit(2000);
-    if (error) {
-      const fallback = await supabase.from('deliverables').select('*').limit(2000);
-      data = fallback.data;
-      error = fallback.error;
+export async function fetchDeliverablesFromSupabase(maxAttempts = 2): Promise<Deliverable[] | null> {
+  let lastError = 'Unknown deliverables read error';
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      let { data, error } = await supabase
+        .from('deliverables')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(2000);
+      if (error) {
+        const fallback = await supabase.from('deliverables').select('*').limit(2000);
+        data = fallback.data;
+        error = fallback.error;
+      }
+      if (!error && data) {
+        lastTableErrors.deliverables = null;
+        return data.map((item: any) => ({
+          id: item.id,
+          empId: item.emp_id,
+          category: item.category,
+          title: item.title,
+          notes: item.notes || '',
+          progress: Number(item.progress) || 0,
+          completed: Boolean(item.completed),
+          timestamp: item.timestamp,
+          date: item.date
+        }));
+      }
+      lastError = error?.message || error?.code || lastError;
+    } catch (err: unknown) {
+      lastError = err instanceof Error ? err.message : String(err);
     }
-    if (error || !data) return null;
-    return data.map((item: any) => ({
-      id: item.id,
-      empId: item.emp_id,
-      category: item.category,
-      title: item.title,
-      notes: item.notes || '',
-      progress: Number(item.progress) || 0,
-      completed: Boolean(item.completed),
-      timestamp: item.timestamp,
-      date: item.date
-    }));
-  } catch {
-    return null;
+    if (attempt < maxAttempts) {
+      await new Promise((resolve) => setTimeout(resolve, 500 * attempt));
+    }
   }
+  lastTableErrors.deliverables = lastError;
+  console.warn('[NANDAN Supabase] fetchDeliverables failed:', lastError);
+  return null;
 }
 
 /**
- * Upsert deliverable in Supabase with automatic retry
+ * Upsert deliverable in Supabase with conflict handling, update/insert fallback & retry
  */
 export async function upsertDeliverableInSupabase(
   deliverable: Deliverable,
-  maxAttempts = 3
+  maxAttempts = 4
 ): Promise<boolean> {
   const payload = {
     id: deliverable.id,
     emp_id: deliverable.empId,
     category: deliverable.category,
     title: deliverable.title,
-    notes: deliverable.notes,
-    progress: deliverable.progress,
-    completed: deliverable.completed,
+    notes: deliverable.notes || '',
+    progress: Math.min(100, Math.max(0, Math.round(Number(deliverable.progress) || 0))),
+    completed: Boolean(deliverable.completed),
     timestamp: deliverable.timestamp,
     date: deliverable.date
   };
+  let lastError = 'Unknown deliverable write error';
+
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      const { error } = await supabase.from('deliverables').upsert(payload);
-      if (!error) return true;
-    } catch {
-      // retry below
+      const { error } = await supabase
+        .from('deliverables')
+        .upsert(payload, { onConflict: 'id' });
+      if (!error) {
+        lastTableErrors.deliverables = null;
+        return true;
+      }
+      lastError = error.message || error.code || lastError;
+
+      // Fallback when table lacks PRIMARY KEY / UNIQUE constraint on id
+      const { data: updatedRows, error: updateErr } = await supabase
+        .from('deliverables')
+        .update({
+          emp_id: payload.emp_id,
+          category: payload.category,
+          title: payload.title,
+          notes: payload.notes,
+          progress: payload.progress,
+          completed: payload.completed,
+          timestamp: payload.timestamp,
+          date: payload.date
+        })
+        .eq('id', payload.id)
+        .select('id');
+
+      if (!updateErr && Array.isArray(updatedRows) && updatedRows.length > 0) {
+        lastTableErrors.deliverables = null;
+        return true;
+      }
+
+      const { error: insertErr } = await supabase.from('deliverables').insert(payload);
+      if (!insertErr) {
+        lastTableErrors.deliverables = null;
+        return true;
+      }
+
+      lastError = insertErr.message || updateErr?.message || lastError;
+    } catch (err: unknown) {
+      lastError = err instanceof Error ? err.message : String(err);
     }
     if (attempt < maxAttempts) {
-      await new Promise((resolve) => setTimeout(resolve, 700 * attempt));
+      await new Promise((resolve) => setTimeout(resolve, 650 * attempt));
     }
   }
+  lastTableErrors.deliverables = lastError;
+  console.warn(`[NANDAN Supabase] upsert deliverable("${deliverable.id}") failed:`, lastError);
   return false;
 }
 
@@ -348,117 +399,148 @@ export async function upsertDeliverableInSupabase(
  * Delete deliverable from Supabase with automatic retry
  */
 export async function deleteDeliverableFromSupabase(id: string, maxAttempts = 3): Promise<boolean> {
+  let lastError = 'Unknown deliverable delete error';
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       const { error } = await supabase.from('deliverables').delete().eq('id', id);
-      if (!error) return true;
-    } catch {
-      // retry below
-    }
-    if (attempt < maxAttempts) {
-      await new Promise((resolve) => setTimeout(resolve, 700 * attempt));
-    }
-  }
-  return false;
-}
-
-/**
- * Save studio logo in Supabase with automatic retry
- */
-export async function saveStudioLogoInSupabase(
-  logoDataUrl: string | null,
-  maxAttempts = 3
-): Promise<boolean> {
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      if (!logoDataUrl) {
-        const { error } = await supabase.from('studio_settings').delete().eq('key', 'studio_logo');
-        if (!error) return true;
-      } else {
-        const { error } = await supabase.from('studio_settings').upsert({
-          key: 'studio_logo',
-          value: logoDataUrl,
-          updated_at: new Date().toISOString()
-        });
-        if (!error) return true;
+      if (!error) {
+        lastTableErrors.deliverables = null;
+        return true;
       }
-    } catch {
-      // retry below
+      lastError = error.message || error.code || lastError;
+    } catch (err: unknown) {
+      lastError = err instanceof Error ? err.message : String(err);
     }
     if (attempt < maxAttempts) {
       await new Promise((resolve) => setTimeout(resolve, 700 * attempt));
     }
   }
+  lastTableErrors.deliverables = lastError;
+  console.warn(`[NANDAN Supabase] delete deliverable("${id}") failed:`, lastError);
   return false;
 }
 
-/**
- * Fetch studio logo from Supabase
- */
-export async function fetchStudioLogoFromSupabase(): Promise<string | null> {
-  try {
-    const { data, error } = await supabase.from('studio_settings').select('value').eq('key', 'studio_logo').maybeSingle();
-    if (error || !data) return null;
-    return data.value;
-  } catch {
-    return null;
-  }
+interface StudioSettingReadResult {
+  ok: boolean;
+  value: string | null;
+  error?: string;
 }
 
 /**
- * Save studio announcement ticker text in Supabase with explicit conflict handling, verification & retry
+ * Duplicate-row-safe & schema-tolerant reader for studio_settings.
+ * Never uses .maybeSingle() so PGRST116 (duplicate rows) can never break reads/writes.
  */
-export async function saveStudioAnnouncementInSupabase(
-  text: string,
-  maxAttempts = 4
-): Promise<SupabaseWriteResult> {
-  let lastError = 'Unknown database error';
+async function readStudioSettingRow(
+  key: string,
+  maxAttempts = 2
+): Promise<StudioSettingReadResult> {
+  let lastError = 'Unknown read error';
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       const { data, error } = await supabase
         .from('studio_settings')
-        .upsert(
-          {
-            key: 'studio_announcement',
-            value: text,
-            updated_at: new Date().toISOString()
-          },
-          { onConflict: 'key' }
-        )
-        .select('key, value')
-        .maybeSingle();
+        .select('key, value, updated_at')
+        .eq('key', key)
+        .order('updated_at', { ascending: false })
+        .limit(1);
 
-      if (!error && (!data || data.value === text)) {
+      if (!error && Array.isArray(data)) {
         lastTableErrors.studio_settings = null;
-        return { ok: true };
+        const val = data[0]?.value;
+        return { ok: true, value: typeof val === 'string' ? val : null };
       }
 
-      lastError = error?.message || error?.code || 'Announcement write did not verify';
+      lastError = error?.message || error?.code || lastError;
 
-      // Fallback in case table schema lacks updated_at or upsert conflict behaved differently
-      const { error: fallbackErr } = await supabase
+      // Fallback if table does not have updated_at column
+      const { data: fallbackData, error: fallbackErr } = await supabase
         .from('studio_settings')
-        .upsert({ key: 'studio_announcement', value: text }, { onConflict: 'key' });
+        .select('key, value')
+        .eq('key', key)
+        .limit(10);
 
-      if (!fallbackErr) {
+      if (!fallbackErr && Array.isArray(fallbackData)) {
+        lastTableErrors.studio_settings = null;
+        const lastValid = [...fallbackData]
+          .reverse()
+          .find((r: any) => r && typeof r.value === 'string' && r.value.length > 0);
+        return { ok: true, value: lastValid ? lastValid.value : null };
+      }
+
+      lastError = fallbackErr?.message || fallbackErr?.code || lastError;
+    } catch (err: unknown) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+
+    if (attempt < maxAttempts) {
+      await new Promise((resolve) => setTimeout(resolve, 450 * attempt));
+    }
+  }
+
+  lastTableErrors.studio_settings = lastError;
+  console.warn(`[NANDAN Supabase] read studio_settings("${key}") failed:`, lastError);
+  return { ok: false, value: null, error: lastError };
+}
+
+/**
+ * Schema-tolerant writer for studio_settings:
+ * 1) upsert with updated_at + onConflict: 'key'
+ * 2) upsert without updated_at + onConflict: 'key'
+ * 3) update existing row(s) by key, or insert if no row exists (works even without UNIQUE constraint on key)
+ */
+async function writeStudioSettingRow(
+  key: string,
+  value: string,
+  maxAttempts = 3
+): Promise<SupabaseWriteResult> {
+  let lastError = 'Unknown write error';
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const nowIso = new Date().toISOString();
+      const { error } = await supabase
+        .from('studio_settings')
+        .upsert({ key, value, updated_at: nowIso }, { onConflict: 'key' });
+
+      if (!error) {
         lastTableErrors.studio_settings = null;
         return { ok: true };
       }
 
-      // Secondary fallback: direct update if row already exists
+      lastError = error.message || error.code || lastError;
+
+      const { error: upsertNoTsErr } = await supabase
+        .from('studio_settings')
+        .upsert({ key, value }, { onConflict: 'key' });
+
+      if (!upsertNoTsErr) {
+        lastTableErrors.studio_settings = null;
+        return { ok: true };
+      }
+
+      // Fallback when table lacks PRIMARY KEY / UNIQUE constraint on key
       const { data: updatedRows, error: updateErr } = await supabase
         .from('studio_settings')
-        .update({ value: text })
-        .eq('key', 'studio_announcement')
+        .update({ value })
+        .eq('key', key)
         .select('key');
 
-      if (!updateErr && updatedRows && updatedRows.length > 0) {
+      if (!updateErr && Array.isArray(updatedRows) && updatedRows.length > 0) {
         lastTableErrors.studio_settings = null;
         return { ok: true };
       }
 
-      lastError = updateErr?.message || fallbackErr?.message || lastError;
+      const { error: insertErr } = await supabase
+        .from('studio_settings')
+        .insert({ key, value });
+
+      if (!insertErr) {
+        lastTableErrors.studio_settings = null;
+        return { ok: true };
+      }
+
+      lastError = insertErr.message || updateErr?.message || upsertNoTsErr.message || lastError;
     } catch (err: unknown) {
       lastError = err instanceof Error ? err.message : String(err);
     }
@@ -469,31 +551,59 @@ export async function saveStudioAnnouncementInSupabase(
   }
 
   lastTableErrors.studio_settings = lastError;
+  console.warn(`[NANDAN Supabase] write studio_settings("${key}") failed:`, lastError);
   return { ok: false, error: lastError };
+}
+
+/**
+ * Save studio logo in Supabase with automatic retry
+ */
+export async function saveStudioLogoInSupabase(
+  logoDataUrl: string | null,
+  maxAttempts = 3
+): Promise<boolean> {
+  if (!logoDataUrl) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const { error } = await supabase.from('studio_settings').delete().eq('key', 'studio_logo');
+        if (!error) return true;
+      } catch {
+        // retry below
+      }
+      if (attempt < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, 700 * attempt));
+      }
+    }
+    return false;
+  }
+  const res = await writeStudioSettingRow('studio_logo', logoDataUrl, maxAttempts);
+  return res.ok;
+}
+
+/**
+ * Fetch studio logo from Supabase
+ */
+export async function fetchStudioLogoFromSupabase(): Promise<string | null> {
+  const res = await readStudioSettingRow('studio_logo', 1);
+  return res.ok ? res.value : null;
+}
+
+/**
+ * Save studio announcement ticker text in Supabase with conflict handling & retry
+ */
+export async function saveStudioAnnouncementInSupabase(
+  text: string,
+  maxAttempts = 4
+): Promise<SupabaseWriteResult> {
+  return writeStudioSettingRow('studio_announcement', text, maxAttempts);
 }
 
 /**
  * Fetch studio announcement ticker text directly from Supabase (tiny 1-row query with retry)
  */
 export async function fetchStudioAnnouncementFromSupabase(maxAttempts = 2): Promise<string | null> {
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      const { data, error } = await supabase
-        .from('studio_settings')
-        .select('value')
-        .eq('key', 'studio_announcement')
-        .maybeSingle();
-      if (!error && data && typeof data.value === 'string' && data.value.trim()) {
-        return data.value;
-      }
-    } catch {
-      // retry below
-    }
-    if (attempt < maxAttempts) {
-      await new Promise((resolve) => setTimeout(resolve, 400 * attempt));
-    }
-  }
-  return null;
+  const res = await readStudioSettingRow('studio_announcement', maxAttempts);
+  return res.ok && res.value && res.value.trim() ? res.value : null;
 }
 
 /**
@@ -501,13 +611,9 @@ export async function fetchStudioAnnouncementFromSupabase(maxAttempts = 2): Prom
  */
 export async function fetchWorkLocationsFromSupabase(): Promise<WorkLocationStore | null> {
   try {
-    const { data, error } = await supabase
-      .from('studio_settings')
-      .select('value')
-      .eq('key', 'work_locations_v1')
-      .maybeSingle();
-    if (error || !data || !data.value) return null;
-    const parsed = JSON.parse(data.value);
+    const res = await readStudioSettingRow('work_locations_v1', 2);
+    if (!res.ok || !res.value) return null;
+    const parsed = JSON.parse(res.value);
     if (parsed && typeof parsed === 'object') {
       return {
         latestByEmp: parsed.latestByEmp && typeof parsed.latestByEmp === 'object' ? parsed.latestByEmp : {},
@@ -524,16 +630,8 @@ export async function fetchWorkLocationsFromSupabase(): Promise<WorkLocationStor
  * Save work locations map in Supabase studio_settings
  */
 export async function saveWorkLocationsInSupabase(store: WorkLocationStore): Promise<boolean> {
-  try {
-    const { error } = await supabase.from('studio_settings').upsert({
-      key: 'work_locations_v1',
-      value: JSON.stringify(store),
-      updated_at: new Date().toISOString()
-    });
-    return !error;
-  } catch {
-    return false;
-  }
+  const res = await writeStudioSettingRow('work_locations_v1', JSON.stringify(store), 2);
+  return res.ok;
 }
 
 /**
@@ -552,27 +650,20 @@ export async function upsertEmployeeWorkLocationInSupabase(
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     let remote: WorkLocationStore | null = null;
-    let readErrorMsg: string | null = null;
+    const readRes = await readStudioSettingRow('work_locations_v1', 1);
 
-    try {
-      const { data, error } = await supabase
-        .from('studio_settings')
-        .select('value')
-        .eq('key', 'work_locations_v1')
-        .maybeSingle();
-      if (error) {
-        readErrorMsg = error.message || error.code || 'Read failed';
-      } else if (data?.value) {
-        const parsed = JSON.parse(data.value);
+    if (readRes.ok && readRes.value) {
+      try {
+        const parsed = JSON.parse(readRes.value);
         if (parsed && typeof parsed === 'object') {
           remote = {
             latestByEmp: parsed.latestByEmp && typeof parsed.latestByEmp === 'object' ? parsed.latestByEmp : {},
             byDate: parsed.byDate && typeof parsed.byDate === 'object' ? parsed.byDate : {}
           };
         }
+      } catch {
+        // ignore malformed json
       }
-    } catch (err: unknown) {
-      readErrorMsg = err instanceof Error ? err.message : String(err);
     }
 
     const base: WorkLocationStore = remote || fallbackStore || { latestByEmp: {}, byDate: {} };
@@ -588,19 +679,18 @@ export async function upsertEmployeeWorkLocationInSupabase(
     };
     finalNext = next;
 
-    if (!readErrorMsg) {
-      const saved = await saveWorkLocationsInSupabase(next);
-      if (saved) {
-        lastTableErrors.studio_settings = null;
+    if (readRes.ok) {
+      const writeRes = await writeStudioSettingRow('work_locations_v1', JSON.stringify(next), 1);
+      if (writeRes.ok) {
         return next;
       }
-      lastError = 'Failed to save work_locations_v1';
+      lastError = writeRes.error || 'Failed to save work_locations_v1';
     } else {
-      lastError = readErrorMsg;
+      lastError = readRes.error || 'Failed to read work_locations_v1';
     }
 
     if (attempt < maxAttempts) {
-      await new Promise((resolve) => setTimeout(resolve, 800 * attempt));
+      await new Promise((resolve) => setTimeout(resolve, 750 * attempt));
     }
   }
 
@@ -615,13 +705,9 @@ export async function upsertEmployeeWorkLocationInSupabase(
  */
 export async function fetchAttendanceMetaFromSupabase(): Promise<AttendanceMetaStore | null> {
   try {
-    const { data, error } = await supabase
-      .from('studio_settings')
-      .select('value')
-      .eq('key', 'attendance_meta_v1')
-      .maybeSingle();
-    if (error || !data || !data.value) return null;
-    const parsed = JSON.parse(data.value);
+    const res = await readStudioSettingRow('attendance_meta_v1', 2);
+    if (!res.ok || !res.value) return null;
+    const parsed = JSON.parse(res.value);
     if (parsed && typeof parsed === 'object' && parsed.byKey && typeof parsed.byKey === 'object') {
       return { byKey: parsed.byKey };
     }
@@ -635,16 +721,8 @@ export async function fetchAttendanceMetaFromSupabase(): Promise<AttendanceMetaS
  * Save attendance metadata store to Supabase studio_settings
  */
 export async function saveAttendanceMetaInSupabase(store: AttendanceMetaStore): Promise<boolean> {
-  try {
-    const { error } = await supabase.from('studio_settings').upsert({
-      key: 'attendance_meta_v1',
-      value: JSON.stringify(store),
-      updated_at: new Date().toISOString()
-    });
-    return !error;
-  } catch {
-    return false;
-  }
+  const res = await writeStudioSettingRow('attendance_meta_v1', JSON.stringify(store), 2);
+  return res.ok;
 }
 
 /**
@@ -663,24 +741,17 @@ export async function updateDayAttendanceMetaInSupabase(
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     let remote: AttendanceMetaStore | null = null;
-    let readErrorMsg: string | null = null;
+    const readRes = await readStudioSettingRow('attendance_meta_v1', 1);
 
-    try {
-      const { data, error } = await supabase
-        .from('studio_settings')
-        .select('value')
-        .eq('key', 'attendance_meta_v1')
-        .maybeSingle();
-      if (error) {
-        readErrorMsg = error.message || error.code || 'Read failed';
-      } else if (data?.value) {
-        const parsed = JSON.parse(data.value);
+    if (readRes.ok && readRes.value) {
+      try {
+        const parsed = JSON.parse(readRes.value);
         if (parsed && typeof parsed === 'object' && parsed.byKey && typeof parsed.byKey === 'object') {
           remote = { byKey: parsed.byKey };
         }
+      } catch {
+        // ignore malformed json
       }
-    } catch (err: unknown) {
-      readErrorMsg = err instanceof Error ? err.message : String(err);
     }
 
     const base: AttendanceMetaStore = remote || fallbackStore || { byKey: {} };
@@ -694,19 +765,18 @@ export async function updateDayAttendanceMetaInSupabase(
     };
     finalNext = next;
 
-    if (!readErrorMsg) {
-      const saved = await saveAttendanceMetaInSupabase(next);
-      if (saved) {
-        lastTableErrors.studio_settings = null;
+    if (readRes.ok) {
+      const writeRes = await writeStudioSettingRow('attendance_meta_v1', JSON.stringify(next), 1);
+      if (writeRes.ok) {
         return next;
       }
-      lastError = 'Failed to save attendance_meta_v1';
+      lastError = writeRes.error || 'Failed to save attendance_meta_v1';
     } else {
-      lastError = readErrorMsg;
+      lastError = readRes.error || 'Failed to read attendance_meta_v1';
     }
 
     if (attempt < maxAttempts) {
-      await new Promise((resolve) => setTimeout(resolve, 800 * attempt));
+      await new Promise((resolve) => setTimeout(resolve, 750 * attempt));
     }
   }
 
@@ -719,17 +789,14 @@ export async function updateDayAttendanceMetaInSupabase(
 const STUDIO_CHAT_SETTINGS_KEY = 'studio_chat_messages_v1';
 
 /**
- * Fetch Studio Chat group message history from Supabase studio_settings
+ * Fetch Studio Chat group message history from Supabase studio_settings with retry
  */
-export async function fetchChatMessagesFromSupabase(): Promise<ChatMessage[] | null> {
+export async function fetchChatMessagesFromSupabase(maxAttempts = 2): Promise<ChatMessage[] | null> {
   try {
-    const { data, error } = await supabase
-      .from('studio_settings')
-      .select('value')
-      .eq('key', STUDIO_CHAT_SETTINGS_KEY)
-      .maybeSingle();
-    if (error || !data || !data.value) return null;
-    const parsed = JSON.parse(data.value);
+    const res = await readStudioSettingRow(STUDIO_CHAT_SETTINGS_KEY, maxAttempts);
+    if (!res.ok) return null;
+    if (!res.value) return [];
+    const parsed = JSON.parse(res.value);
     if (Array.isArray(parsed)) {
       return mergeChatMessages([], parsed);
     }
@@ -746,7 +813,7 @@ export interface ChatSaveResult {
 }
 
 /**
- * Fetch-merge-upsert one or more Studio Chat messages in Supabase with 3x retry & error reporting
+ * Fetch-merge-upsert one or more Studio Chat messages in Supabase (lossless merge of remote + local + incoming)
  */
 export async function appendChatMessageInSupabase(
   newMessages: ChatMessage | ChatMessage[],
@@ -757,50 +824,38 @@ export async function appendChatMessageInSupabase(
   let lastError = 'Unknown chat sync error';
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    let remote: ChatMessage[] | null = null;
-    let readErrorMsg: string | null = null;
+    let remote: ChatMessage[] = [];
+    const readRes = await readStudioSettingRow(STUDIO_CHAT_SETTINGS_KEY, 1);
 
-    try {
-      const { data, error } = await supabase
-        .from('studio_settings')
-        .select('value')
-        .eq('key', STUDIO_CHAT_SETTINGS_KEY)
-        .maybeSingle();
-
-      if (error) {
-        readErrorMsg = error.message || error.code || 'Read failed';
-      } else if (data?.value) {
-        const parsed = JSON.parse(data.value);
+    if (readRes.ok && readRes.value) {
+      try {
+        const parsed = JSON.parse(readRes.value);
         if (Array.isArray(parsed)) {
           remote = mergeChatMessages([], parsed);
         }
+      } catch {
+        // ignore malformed json
       }
-    } catch (err: unknown) {
-      readErrorMsg = err instanceof Error ? err.message : String(err);
     }
 
-    if (!readErrorMsg) {
-      const base = remote || fallbackMessages;
-      const merged = mergeChatMessages(base, incomingList);
-      try {
-        const { error: upsertError } = await supabase.from('studio_settings').upsert({
-          key: STUDIO_CHAT_SETTINGS_KEY,
-          value: JSON.stringify(merged),
-          updated_at: new Date().toISOString()
-        });
-        if (!upsertError) {
-          return { messages: merged, saved: true };
-        }
-        lastError = upsertError.message || upsertError.code || 'Write failed';
-      } catch (err: unknown) {
-        lastError = err instanceof Error ? err.message : String(err);
+    if (readRes.ok) {
+      // Lossless merge: combine remote DB history + local cache (including live WebSocket broadcasts) + new messages
+      const merged = mergeChatMessages(mergeChatMessages(remote, fallbackMessages), incomingList);
+      const writeRes = await writeStudioSettingRow(
+        STUDIO_CHAT_SETTINGS_KEY,
+        JSON.stringify(merged),
+        1
+      );
+      if (writeRes.ok) {
+        return { messages: merged, saved: true };
       }
+      lastError = writeRes.error || 'Write failed';
     } else {
-      lastError = readErrorMsg;
+      lastError = readRes.error || 'Read failed';
     }
 
     if (attempt < maxAttempts) {
-      await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
+      await new Promise((resolve) => setTimeout(resolve, 850 * attempt));
     }
   }
 
@@ -831,17 +886,29 @@ export async function fetchBundledStudioSettingsFromSupabase(): Promise<BundledS
       'attendance_meta_v1',
       STUDIO_CHAT_SETTINGS_KEY
     ];
-    const { data, error } = await supabase
+    let { data, error } = await supabase
       .from('studio_settings')
-      .select('key, value')
-      .in('key', keys);
+      .select('key, value, updated_at')
+      .in('key', keys)
+      .order('updated_at', { ascending: true });
+
+    if (error) {
+      const fallback = await supabase
+        .from('studio_settings')
+        .select('key, value')
+        .in('key', keys);
+      data = fallback.data as any;
+      error = fallback.error;
+    }
 
     if (error || !data) {
       lastTableErrors.studio_settings = error?.message || 'Failed to read studio_settings';
+      console.warn('[NANDAN Supabase] fetchBundledStudioSettings failed:', lastTableErrors.studio_settings);
       return null;
     }
     lastTableErrors.studio_settings = null;
 
+    // Because rows are ordered by updated_at ASC, newer rows overwrite older duplicates if any exist
     const map = new Map<string, string>();
     data.forEach((row: any) => {
       if (row && typeof row.key === 'string' && typeof row.value === 'string') {
@@ -899,6 +966,7 @@ export async function fetchBundledStudioSettingsFromSupabase(): Promise<BundledS
     };
   } catch (err: unknown) {
     lastTableErrors.studio_settings = err instanceof Error ? err.message : String(err);
+    console.warn('[NANDAN Supabase] fetchBundledStudioSettings exception:', lastTableErrors.studio_settings);
     return null;
   }
 }
@@ -932,8 +1000,14 @@ export interface StudioWorkLocationBroadcastPayload {
   location: WorkLocation;
 }
 
+export interface StudioDeliverableBroadcastPayload {
+  action: 'upsert' | 'delete';
+  tasks?: Deliverable[];
+  taskId?: string;
+}
+
 /**
- * Subscribe to the live Studio Realtime WebSocket channel (Chat + Attendance Broadcast + Presence — zero Postgres pool usage)
+ * Subscribe to the live Studio Realtime WebSocket channel (Chat + Attendance + Deliverables + Announcement + Presence)
  */
 export function subscribeToStudioChatChannel(
   currentUser: StudioChatPresenceUser,
@@ -943,7 +1017,8 @@ export function subscribeToStudioChatChannel(
   onAttendanceBroadcast?: (payload: StudioAttendanceBroadcastPayload) => void,
   onWorkLocationBroadcast?: (payload: StudioWorkLocationBroadcastPayload) => void,
   onSubscribed?: () => void,
-  onAnnouncementBroadcast?: (text: string) => void
+  onAnnouncementBroadcast?: (text: string) => void,
+  onDeliverableEvent?: (payload: StudioDeliverableBroadcastPayload) => void
 ): RealtimeChannel {
   const channel = supabase.channel('nandan-studio-chat-room', {
     config: {
@@ -1004,6 +1079,52 @@ export function subscribeToStudioChatChannel(
         const val = change?.new?.value;
         if (onAnnouncementBroadcast && typeof val === 'string' && val.trim()) {
           onAnnouncementBroadcast(val);
+        }
+      }
+    )
+    .on('broadcast', { event: 'studio:deliverables' }, ({ payload }) => {
+      if (onDeliverableEvent && payload && typeof payload === 'object') {
+        if (payload.action === 'upsert' && Array.isArray(payload.tasks) && payload.tasks.length > 0) {
+          onDeliverableEvent({ action: 'upsert', tasks: payload.tasks as Deliverable[] });
+        } else if (payload.action === 'delete' && typeof payload.taskId === 'string') {
+          onDeliverableEvent({ action: 'delete', taskId: payload.taskId });
+        }
+      }
+    })
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'deliverables'
+      },
+      (change: any) => {
+        if (!onDeliverableEvent) return;
+        if (change?.eventType === 'DELETE') {
+          const oldId = change?.old?.id;
+          if (typeof oldId === 'string') {
+            onDeliverableEvent({ action: 'delete', taskId: oldId });
+          }
+          return;
+        }
+        const row = change?.new;
+        if (row && typeof row.id === 'string' && typeof row.emp_id === 'string') {
+          onDeliverableEvent({
+            action: 'upsert',
+            tasks: [
+              {
+                id: row.id,
+                empId: row.emp_id,
+                category: row.category,
+                title: row.title,
+                notes: row.notes || '',
+                progress: Number(row.progress) || 0,
+                completed: Boolean(row.completed),
+                timestamp: row.timestamp,
+                date: row.date
+              }
+            ]
+          });
         }
       }
     )

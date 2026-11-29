@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { CREATIVE_CATEGORIES, User } from '../../types.ts';
 
 interface AssignDirectiveModalProps {
@@ -16,6 +16,12 @@ export const AssignDirectiveModal: React.FC<AssignDirectiveModalProps> = ({
   const [selectedCategories, setSelectedCategories] = useState<string[]>([CREATIVE_CATEGORIES[0]]);
   const [title, setTitle] = useState('');
   const [instructions, setInstructions] = useState('');
+
+  useEffect(() => {
+    if (!targetUserId && staffList.length > 0) {
+      setTargetUserId(staffList[0].id);
+    }
+  }, [staffList, targetUserId]);
 
   const allSelected = selectedCategories.length === CREATIVE_CATEGORIES.length;
 

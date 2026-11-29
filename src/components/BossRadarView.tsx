@@ -282,7 +282,10 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
                     shiftTimeText = hrs > 0 ? `${hrs}h ${String(remM).padStart(2, '0')}m` : `${remM}m`;
                   }
 
-                  const staffTasks = deliverables.filter(d => d.empId === staff.id);
+                  const staffNormId = (staff.id || '').trim().toLowerCase();
+                  const staffTasks = deliverables.filter(
+                    (d) => (d.empId || '').trim().toLowerCase() === staffNormId
+                  );
                   const compTasks = staffTasks.filter(d => d.progress >= 100).length;
                   const totalTasks = staffTasks.length;
                   const avgVelocity = totalTasks > 0

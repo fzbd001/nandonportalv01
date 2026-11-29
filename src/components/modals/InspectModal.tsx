@@ -37,9 +37,12 @@ export const InspectModal: React.FC<InspectModalProps> = ({
   const isTodaySystemLogout = Boolean(todayMeta?.systemLogout && !todayLog?.isCheckedIn);
   const isReCheckInAllowed = Boolean(todayMeta?.reCheckInAllowed);
 
-  const staffTasks = deliverables.filter(d => d.empId === user.id);
+  const userNormId = (user.id || '').trim().toLowerCase();
+  const staffTasks = deliverables.filter(
+    (d) => (d.empId || '').trim().toLowerCase() === userNormId
+  );
   const staffLogs = attendanceLogs
-    .filter(a => a.empId === user.id)
+    .filter((a) => (a.empId || '').trim().toLowerCase() === userNormId)
     .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
     .slice(0, 5);
 

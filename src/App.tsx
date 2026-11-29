@@ -86,6 +86,7 @@ import {
   getPersistentWorkLocation,
   getTodayDateString,
   INITIAL_USERS,
+  MAX_CHAT_HISTORY,
   mergeChatMessages,
   OFFICE_MAX_SHIFT_MINUTES,
   safeRemoveStorage,
@@ -296,8 +297,14 @@ export default function App() {
   >(new Map());
   const lastAutoLocSyncRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
   const pendingAnnouncementRef = useRef<{ text: string; savedAt: number; synced: boolean } | null>(null);
+  const pendingDeliverablesRef = useRef<Map<string, { task: Deliverable; savedAt: number; synced: boolean }>>(new Map());
+  const pendingDeletedDeliverablesRef = useRef<Map<string, number>>(new Map());
   const pendingChatMessagesRef = useRef<Map<string, ChatMessage>>(new Map());
   const chatMessagesRef = useRef<ChatMessage[]>(chatMessages);
+  const isFlushingChatRef = useRef(false);
+  const needsAnotherChatFlushRef = useRef(false);
+  const [liveDirectiveToast, setLiveDirectiveToast] = useState<{ id: string; title: string; category: string } | null>(null);
+  const directiveToastTimerRef = useRef<number | null>(null);
 
   const isRemoteLogNewerThanLocal = (remote: AttendanceLog, local: AttendanceLog): boolean => {
     const remoteTs = Number(remote.checkInTimestamp) || 0;
@@ -313,27 +320,83 @@ export default function App() {
   }, [chatMessages]);
 
   const flushPendingChatMessages = async (): Promise<boolean> => {
-    const pendingList = Array.from(pendingChatMessagesRef.current.values());
-    if (pendingList.length === 0) return true;
-    const res = await appendChatMessageInSupabase(pendingList, chatMessagesRef.current, 3);
-    if (res.saved) {
-      pendingList.forEach((m) => pendingChatMessagesRef.current.delete(m.id));
-      setChatMessages((prev) => mergeChatMessages(prev, res.messages));
-      setSupabaseStatus((prev) =>
-        prev.connected && prev.tablesReady
-          ? prev
-          : { connected: true, tablesReady: true, message: 'Connected to Supabase.' }
-      );
+    if (pendingChatMessagesRef.current.size === 0) return true;
+    if (isFlushingChatRef.current) {
+      needsAnotherChatFlushRef.current = true;
       return true;
     }
-    if (res.error) {
-      setSupabaseStatus({
-        connected: false,
-        tablesReady: false,
-        message: `Chat sync error: ${res.error}`
-      });
+
+    isFlushingChatRef.current = true;
+    let allSaved = true;
+
+    try {
+      do {
+        needsAnotherChatFlushRef.current = false;
+        const pendingList = Array.from(pendingChatMessagesRef.current.values());
+        if (pendingList.length === 0) break;
+
+        const res = await appendChatMessageInSupabase(pendingList, chatMessagesRef.current, 3);
+        if (res.saved) {
+          pendingList.forEach((m) => pendingChatMessagesRef.current.delete(m.id));
+          const merged = mergeChatMessages(chatMessagesRef.current, res.messages);
+          chatMessagesRef.current = merged;
+          setChatMessages(merged);
+          setSupabaseStatus((prev) =>
+            prev.connected && prev.tablesReady
+              ? prev
+              : { connected: true, tablesReady: true, message: 'Connected to Supabase.' }
+          );
+        } else {
+          allSaved = false;
+          if (res.error) {
+            setSupabaseStatus({
+              connected: false,
+              tablesReady: false,
+              message: `Chat sync error: ${res.error}`
+            });
+          }
+          break;
+        }
+      } while (needsAnotherChatFlushRef.current && pendingChatMessagesRef.current.size > 0);
+    } finally {
+      isFlushingChatRef.current = false;
     }
-    return false;
+
+    return allSaved;
+  };
+
+  const reconcileRemoteChatMessages = (remote: ChatMessage[], shouldMarkRead = false) => {
+    const localBefore = chatMessagesRef.current;
+    const remoteIds = new Set(remote.map((m) => m.id));
+    const oldestRemoteTs =
+      remote.length >= MAX_CHAT_HISTORY ? Number(remote[0]?.createdAt) || 0 : 0;
+
+    // Self-healing backfill: any local messages missing from Supabase (e.g. from earlier live broadcasts or offline sends) get pushed up automatically
+    const missingFromRemote = localBefore.filter(
+      (m) =>
+        m &&
+        m.id &&
+        !remoteIds.has(m.id) &&
+        (oldestRemoteTs === 0 || (Number(m.createdAt) || 0) >= oldestRemoteTs)
+    );
+
+    const merged = mergeChatMessages(localBefore, remote);
+    chatMessagesRef.current = merged;
+    setChatMessages(merged);
+
+    if (shouldMarkRead && currentUser) {
+      const latestTs =
+        merged.length > 0 ? Math.max(...merged.map((m) => Number(m.createdAt) || 0)) : Date.now();
+      setChatLastReadByUser((prev) => ({
+        ...prev,
+        [currentUser.id]: Math.max(prev[currentUser.id] || 0, latestTs, Date.now())
+      }));
+    }
+
+    if (missingFromRemote.length > 0) {
+      missingFromRemote.forEach((m) => pendingChatMessagesRef.current.set(m.id, m));
+      flushPendingChatMessages().catch(() => {});
+    }
   };
 
   const persistAndBroadcastAttendance = async (
@@ -550,8 +613,8 @@ export default function App() {
       setAttendanceMeta(mergedMeta);
       safeSetStorage(STORAGE_KEYS.ATTENDANCE_META, JSON.stringify(mergedMeta));
     }
-    if (bundled.chatMessages) {
-      setChatMessages((prev) => mergeChatMessages(prev, bundled.chatMessages!));
+    if (bundled.chatMessages !== null) {
+      reconcileRemoteChatMessages(bundled.chatMessages);
     }
     return true;
   };
@@ -655,9 +718,47 @@ export default function App() {
         }
       }
 
-      const dbDeliv = await fetchDeliverablesFromSupabase();
+      // Flush any unsynced deliverables (e.g. Boss directives or employee tasks) before reading remote table
+      for (const [taskId, entry] of Array.from(pendingDeliverablesRef.current.entries())) {
+        if (!entry.synced) {
+          const saved = await upsertDeliverableInSupabase(entry.task, 2);
+          if (saved) {
+            pendingDeliverablesRef.current.set(taskId, {
+              ...entry,
+              synced: true,
+              savedAt: Date.now()
+            });
+          }
+        }
+      }
+
+      const dbDeliv = await fetchDeliverablesFromSupabase(2);
       if (dbDeliv !== null) {
-        setDeliverables(dbDeliv);
+        const nowMs = Date.now();
+        // Prune expired delete tombstones (>25s)
+        for (const [delId, deletedAt] of Array.from(pendingDeletedDeliverablesRef.current.entries())) {
+          if (nowMs - deletedAt > 25000) {
+            pendingDeletedDeliverablesRef.current.delete(delId);
+          }
+        }
+        const mergedById = new Map<string, Deliverable>();
+        dbDeliv.forEach((d) => {
+          if (!pendingDeletedDeliverablesRef.current.has(d.id)) {
+            mergedById.set(d.id, d);
+          }
+        });
+        for (const [taskId, entry] of Array.from(pendingDeliverablesRef.current.entries())) {
+          if (pendingDeletedDeliverablesRef.current.has(taskId)) {
+            pendingDeliverablesRef.current.delete(taskId);
+            continue;
+          }
+          if (!entry.synced || nowMs - entry.savedAt < 25000) {
+            mergedById.set(taskId, entry.task);
+          } else {
+            pendingDeliverablesRef.current.delete(taskId);
+          }
+        }
+        setDeliverables(Array.from(mergedById.values()));
         anySuccess = true;
       }
 
@@ -672,6 +773,15 @@ export default function App() {
         const directAnn = await fetchStudioAnnouncementFromSupabase(2);
         if (directAnn) {
           applyRemoteAnnouncement(directAnn);
+          anySuccess = true;
+        }
+      }
+
+      // Dedicated fallback for Studio Chat history if the multi-key bundle missed or timed out
+      if (!bundled || bundled.chatMessages === null) {
+        const directChat = await fetchChatMessagesFromSupabase(2);
+        if (directChat !== null) {
+          reconcileRemoteChatMessages(directChat);
           anySuccess = true;
         }
       }
@@ -770,6 +880,28 @@ export default function App() {
     const onStorageSync = (e: StorageEvent) => {
       if (e.key === STORAGE_KEYS.ANNOUNCEMENT && typeof e.newValue === 'string' && e.newValue.trim()) {
         setAnnouncement(e.newValue);
+      } else if (e.key === STORAGE_KEYS.CHAT_MESSAGES && typeof e.newValue === 'string') {
+        try {
+          const parsed = JSON.parse(e.newValue);
+          if (Array.isArray(parsed)) {
+            setChatMessages((prev) => {
+              const merged = mergeChatMessages(prev, parsed);
+              chatMessagesRef.current = merged;
+              return merged;
+            });
+          }
+        } catch {
+          // ignore malformed storage
+        }
+      } else if (e.key === STORAGE_KEYS.DELIVERABLES && typeof e.newValue === 'string') {
+        try {
+          const parsed = JSON.parse(e.newValue);
+          if (Array.isArray(parsed)) {
+            setDeliverables(parsed);
+          }
+        } catch {
+          // ignore malformed storage
+        }
       }
     };
 
@@ -864,10 +996,11 @@ export default function App() {
         isBoss: currentUser.isBoss
       },
       (incomingMsg) => {
-        setChatMessages((prev) => {
-          if (prev.some((m) => m.id === incomingMsg.id)) return prev;
-          return mergeChatMessages(prev, [incomingMsg]);
-        });
+        if (!chatMessagesRef.current.some((m) => m.id === incomingMsg.id)) {
+          const next = mergeChatMessages(chatMessagesRef.current, [incomingMsg]);
+          chatMessagesRef.current = next;
+          setChatMessages(next);
+        }
         if (incomingMsg.senderId !== currentUser.id) {
           if (isChatModalOpenRef.current) {
             setChatLastReadByUser((prev) => ({
@@ -991,10 +1124,33 @@ export default function App() {
               // ignore broadcast error
             });
         }
-        // Pull the latest 1-row ticker immediately whenever the realtime channel connects/reconnects
+        // Pull the latest ticker, deliverables & Studio Chat history immediately whenever the realtime channel connects/reconnects
         fetchStudioAnnouncementFromSupabase(2)
           .then((latestAnn) => {
             if (latestAnn) applyRemoteAnnouncement(latestAnn);
+          })
+          .catch(() => {});
+        fetchChatMessagesFromSupabase(2)
+          .then((remoteChat) => {
+            if (remoteChat !== null) reconcileRemoteChatMessages(remoteChat);
+          })
+          .catch(() => {});
+        fetchDeliverablesFromSupabase(2)
+          .then((remoteDeliv) => {
+            if (remoteDeliv !== null) {
+              setDeliverables((prev) => {
+                const byId = new Map<string, Deliverable>();
+                remoteDeliv.forEach((d) => {
+                  if (!pendingDeletedDeliverablesRef.current.has(d.id)) byId.set(d.id, d);
+                });
+                prev.forEach((d) => {
+                  if (pendingDeliverablesRef.current.has(d.id) && !pendingDeletedDeliverablesRef.current.has(d.id)) {
+                    byId.set(d.id, pendingDeliverablesRef.current.get(d.id)!.task);
+                  }
+                });
+                return Array.from(byId.values());
+              });
+            }
           })
           .catch(() => {});
       },
@@ -1006,6 +1162,59 @@ export default function App() {
         };
         setAnnouncement(incomingAnnouncement);
         safeSetStorage(STORAGE_KEYS.ANNOUNCEMENT, incomingAnnouncement);
+      },
+      (delivEvent) => {
+        if (delivEvent.action === 'delete' && delivEvent.taskId) {
+          pendingDeletedDeliverablesRef.current.set(delivEvent.taskId, Date.now());
+          pendingDeliverablesRef.current.delete(delivEvent.taskId);
+          setDeliverables((prev) => prev.filter((d) => d.id !== delivEvent.taskId));
+          return;
+        }
+        if (delivEvent.action === 'upsert' && delivEvent.tasks && delivEvent.tasks.length > 0) {
+          const incomingTasks = delivEvent.tasks;
+          const nowMs = Date.now();
+          incomingTasks.forEach((t) => {
+            pendingDeletedDeliverablesRef.current.delete(t.id);
+            pendingDeliverablesRef.current.set(t.id, { task: t, savedAt: nowMs, synced: true });
+          });
+
+          const myNormId = (currentUser.id || '').trim().toLowerCase();
+          let newlyAssignedForMe: Deliverable | null = null;
+
+          setDeliverables((prev) => {
+            const existingIds = new Set(prev.map((d) => d.id));
+            const byId = new Map<string, Deliverable>();
+            // Put incoming new tasks first so newly assigned tasks show at the very top of Today's Deliverables
+            incomingTasks.forEach((t) => {
+              if (
+                !existingIds.has(t.id) &&
+                !currentUser.isBoss &&
+                t.title.includes('[DIRECTOR DIRECTIVE]') &&
+                (t.empId || '').trim().toLowerCase() === myNormId
+              ) {
+                newlyAssignedForMe = t;
+              }
+              byId.set(t.id, t);
+            });
+            prev.forEach((d) => {
+              if (!byId.has(d.id)) byId.set(d.id, d);
+            });
+            return Array.from(byId.values());
+          });
+
+          if (newlyAssignedForMe) {
+            const assigned: Deliverable = newlyAssignedForMe;
+            const cleanTitle = assigned.title.replace('[DIRECTOR DIRECTIVE]', '').trim() || assigned.category;
+            setLiveDirectiveToast({ id: assigned.id, title: cleanTitle, category: assigned.category });
+            if (directiveToastTimerRef.current !== null) {
+              window.clearTimeout(directiveToastTimerRef.current);
+            }
+            directiveToastTimerRef.current = window.setTimeout(() => {
+              setLiveDirectiveToast(null);
+              directiveToastTimerRef.current = null;
+            }, 9000);
+          }
+        }
       }
     );
 
@@ -1229,13 +1438,15 @@ export default function App() {
     }
   }, [savedLogo]);
 
-  // Notifications generator
+  // Notifications generator (case-insensitive empId match so assigned directives always appear)
   const notifications: NotificationItem[] = [];
   if (currentUser) {
+    const myNormId = (currentUser.id || '').trim().toLowerCase();
     deliverables.forEach((task) => {
       if (task.title.includes('[DIRECTOR DIRECTIVE]')) {
-        if (currentUser.isBoss || task.empId === currentUser.id) {
-          const assignedStaff = users.find((u) => u.id === task.empId);
+        const taskNormEmp = (task.empId || '').trim().toLowerCase();
+        if (currentUser.isBoss || taskNormEmp === myNormId) {
+          const assignedStaff = users.find((u) => (u.id || '').trim().toLowerCase() === taskNormEmp);
           notifications.unshift({
             id: `notif-${task.id}`,
             taskId: task.id,
@@ -1748,9 +1959,21 @@ export default function App() {
       date: getTodayDateString()
     };
 
+    pendingDeliverablesRef.current.set(newTask.id, { task: newTask, savedAt: Date.now(), synced: false });
     setDeliverables((prev) => [newTask, ...prev]);
     playChime();
-    void upsertDeliverableInSupabase(newTask);
+
+    if (chatChannelRef.current) {
+      chatChannelRef.current
+        .send({ type: 'broadcast', event: 'studio:deliverables', payload: { action: 'upsert', tasks: [newTask] } })
+        .catch(() => {});
+    }
+
+    upsertDeliverableInSupabase(newTask, 4).then((saved) => {
+      if (saved && pendingDeliverablesRef.current.has(newTask.id)) {
+        pendingDeliverablesRef.current.set(newTask.id, { task: newTask, savedAt: Date.now(), synced: true });
+      }
+    });
 
     syncLocalExpressApi('/api/deliverables', {
       method: 'POST',
@@ -1770,8 +1993,20 @@ export default function App() {
       completed: nextProg >= 100
     };
 
+    pendingDeliverablesRef.current.set(taskId, { task: targetTask, savedAt: Date.now(), synced: false });
     setDeliverables((prev) => prev.map((t) => (t.id === taskId ? targetTask : t)));
-    void upsertDeliverableInSupabase(targetTask);
+
+    if (chatChannelRef.current) {
+      chatChannelRef.current
+        .send({ type: 'broadcast', event: 'studio:deliverables', payload: { action: 'upsert', tasks: [targetTask] } })
+        .catch(() => {});
+    }
+
+    upsertDeliverableInSupabase(targetTask, 4).then((saved) => {
+      if (saved && pendingDeliverablesRef.current.has(taskId)) {
+        pendingDeliverablesRef.current.set(taskId, { task: targetTask, savedAt: Date.now(), synced: true });
+      }
+    });
 
     syncLocalExpressApi(`/api/deliverables/${taskId}`, {
       method: 'PATCH',
@@ -1791,9 +2026,21 @@ export default function App() {
       progress: completedVal ? 100 : 0
     };
 
+    pendingDeliverablesRef.current.set(taskId, { task: targetTask, savedAt: Date.now(), synced: false });
     setDeliverables((prev) => prev.map((t) => (t.id === taskId ? targetTask : t)));
     playChime();
-    void upsertDeliverableInSupabase(targetTask);
+
+    if (chatChannelRef.current) {
+      chatChannelRef.current
+        .send({ type: 'broadcast', event: 'studio:deliverables', payload: { action: 'upsert', tasks: [targetTask] } })
+        .catch(() => {});
+    }
+
+    upsertDeliverableInSupabase(targetTask, 4).then((saved) => {
+      if (saved && pendingDeliverablesRef.current.has(taskId)) {
+        pendingDeliverablesRef.current.set(taskId, { task: targetTask, savedAt: Date.now(), synced: true });
+      }
+    });
 
     syncLocalExpressApi(`/api/deliverables/${taskId}`, {
       method: 'PATCH',
@@ -1804,7 +2051,16 @@ export default function App() {
 
   const handleDeleteDeliverable = (taskId: string) => {
     if (!isCurrentEmployeeCheckedIn()) return;
+    pendingDeletedDeliverablesRef.current.set(taskId, Date.now());
+    pendingDeliverablesRef.current.delete(taskId);
     setDeliverables((prev) => prev.filter((t) => t.id !== taskId));
+
+    if (chatChannelRef.current) {
+      chatChannelRef.current
+        .send({ type: 'broadcast', event: 'studio:deliverables', payload: { action: 'delete', taskId } })
+        .catch(() => {});
+    }
+
     void deleteDeliverableFromSupabase(taskId);
 
     syncLocalExpressApi(`/api/deliverables/${taskId}`, {
@@ -1812,7 +2068,7 @@ export default function App() {
     });
   };
 
-  // Boss Directive handler (supports assigning one or multiple categories at once)
+  // Boss Directive handler — instant 0ms UI + live WebSocket broadcast + verified Supabase upsert + post-commit broadcast
   const handleAssignDirective = (
     empId: string,
     categories: string[],
@@ -1826,7 +2082,7 @@ export default function App() {
 
     const newTasks: Deliverable[] = categories.map((cat, idx) => ({
       id: `del-${baseTs}-${idx}`,
-      empId,
+      empId: empId.trim(),
       category: cat,
       title: title.trim() ? `[DIRECTOR DIRECTIVE] ${title.trim()}` : `[DIRECTOR DIRECTIVE] ${cat}`,
       notes: instructions,
@@ -1836,17 +2092,48 @@ export default function App() {
       date: today
     }));
 
+    newTasks.forEach((task) => {
+      pendingDeliverablesRef.current.set(task.id, { task, savedAt: baseTs, synced: false });
+    });
     setDeliverables((prev) => [...newTasks, ...prev]);
     playChime();
 
-    newTasks.forEach((task) => {
-      void upsertDeliverableInSupabase(task);
-      syncLocalExpressApi('/api/deliverables', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(task)
-      });
-    });
+    const broadcastDirectives = () => {
+      if (chatChannelRef.current) {
+        chatChannelRef.current
+          .send({
+            type: 'broadcast',
+            event: 'studio:deliverables',
+            payload: { action: 'upsert', tasks: newTasks }
+          })
+          .catch(() => {});
+      }
+    };
+
+    // 1. Instant live broadcast so the assigned Employee sees the notification & task immediately
+    broadcastDirectives();
+
+    // 2. Persist all assigned tasks to Supabase and send post-commit confirmation broadcast
+    Promise.all(
+      newTasks.map(async (task) => {
+        const saved = await upsertDeliverableInSupabase(task, 4);
+        if (saved && pendingDeliverablesRef.current.has(task.id)) {
+          pendingDeliverablesRef.current.set(task.id, { task, savedAt: Date.now(), synced: true });
+        }
+        syncLocalExpressApi('/api/deliverables', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(task)
+        });
+        return saved;
+      })
+    )
+      .then((results) => {
+        if (results.some(Boolean)) {
+          broadcastDirectives();
+        }
+      })
+      .catch(() => {});
   };
 
   // Auth handlers (checks local cache first, then fetches latest cloud roster once if not matched)
@@ -1923,10 +2210,22 @@ export default function App() {
     setSystemLogoutNotice(null);
     setCurrentUser(user);
     playChime();
-    // Immediately pull the latest Boss ticker on login so staff never see a stale cached ticker
+    // Immediately pull the latest Boss ticker, deliverables & Studio Chat history on login so a new PC never misses anything
     fetchStudioAnnouncementFromSupabase(2)
       .then((latestAnn) => {
         if (latestAnn) applyRemoteAnnouncement(latestAnn);
+      })
+      .catch(() => {});
+    fetchChatMessagesFromSupabase(2)
+      .then((remoteChat) => {
+        if (remoteChat !== null) reconcileRemoteChatMessages(remoteChat);
+      })
+      .catch(() => {});
+    fetchDeliverablesFromSupabase(2)
+      .then((remoteDeliv) => {
+        if (remoteDeliv !== null) {
+          setDeliverables(remoteDeliv);
+        }
       })
       .catch(() => {});
     return true;
@@ -2145,13 +2444,9 @@ export default function App() {
       if (pendingChatMessagesRef.current.size > 0) {
         await flushPendingChatMessages();
       }
-      const remote = await fetchChatMessagesFromSupabase();
-      if (remote) {
-        setChatMessages((prev) => {
-          const merged = mergeChatMessages(prev, remote);
-          markChatAsReadForCurrentUser(merged);
-          return merged;
-        });
+      const remote = await fetchChatMessagesFromSupabase(2);
+      if (remote !== null) {
+        reconcileRemoteChatMessages(remote, true);
         setSupabaseStatus((prev) =>
           prev.connected && prev.tablesReady
             ? prev
@@ -2178,14 +2473,10 @@ export default function App() {
         flushPendingChatMessages();
         return;
       }
-      fetchChatMessagesFromSupabase()
+      fetchChatMessagesFromSupabase(1)
         .then((remote) => {
-          if (remote) {
-            setChatMessages((prev) => {
-              const merged = mergeChatMessages(prev, remote);
-              markChatAsReadForCurrentUser(merged);
-              return merged;
-            });
+          if (remote !== null) {
+            reconcileRemoteChatMessages(remote, true);
           }
           if (tickCount % 3 === 0) {
             syncLatestAttendanceForChat().catch(() => {
@@ -2230,8 +2521,10 @@ export default function App() {
     // Track in pending queue until confirmed persisted in Supabase
     pendingChatMessagesRef.current.set(newMsg.id, newMsg);
 
-    // Optimistic local state update (idempotent by id)
-    setChatMessages((prev) => mergeChatMessages(prev, [newMsg]));
+    // Optimistic local state + synchronous ref update so immediate flush includes newMsg
+    const nextMerged = mergeChatMessages(chatMessagesRef.current, [newMsg]);
+    chatMessagesRef.current = nextMerged;
+    setChatMessages(nextMerged);
     setChatLastReadByUser((prev) => ({
       ...prev,
       [currentUser.id]: nowTs
@@ -2250,7 +2543,7 @@ export default function App() {
         });
     }
 
-    // Authoritative persistence in Supabase with 3x retry & automatic pending queue flush
+    // Serialized authoritative persistence in Supabase with 3x retry & automatic pending queue flush
     flushPendingChatMessages().catch(() => {
       // retried automatically on next 4s/20s sync
     });
@@ -2408,6 +2701,49 @@ export default function App() {
             isBoss={currentUser.isBoss}
             onSaveAnnouncement={handleSaveAnnouncement}
           />
+
+          {liveDirectiveToast && !currentUser.isBoss && (
+            <div className="w-full max-w-7xl mx-auto mb-4">
+              <div className="bg-rose-50 border border-rose-200 rounded-2xl px-4 py-3 flex items-center justify-between gap-3 shadow-sm">
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleNotificationClick({
+                      id: `notif-${liveDirectiveToast.id}`,
+                      taskId: liveDirectiveToast.id,
+                      title: 'New Director Directive Assigned',
+                      desc: liveDirectiveToast.title,
+                      time: 'Just now',
+                      icon: 'fa-bullhorn',
+                      iconBg: 'bg-rose-50 text-rose-600 border-rose-200'
+                    });
+                    setLiveDirectiveToast(null);
+                  }}
+                  className="flex items-center gap-3 text-left min-w-0 flex-1 cursor-pointer"
+                >
+                  <div className="w-9 h-9 rounded-xl bg-rose-600 text-white flex items-center justify-center flex-shrink-0 shadow-xs">
+                    <i className="fa-solid fa-bullhorn text-xs"></i>
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-extrabold text-rose-900">
+                      New Director Directive Assigned · {liveDirectiveToast.category}
+                    </div>
+                    <div className="text-xs font-semibold text-rose-700 truncate">
+                      {liveDirectiveToast.title} — Click to view task
+                    </div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLiveDirectiveToast(null)}
+                  className="w-7 h-7 rounded-full hover:bg-rose-100 text-rose-500 flex items-center justify-center flex-shrink-0 cursor-pointer"
+                  title="Dismiss"
+                >
+                  <i className="fa-solid fa-xmark text-xs"></i>
+                </button>
+              </div>
+            </div>
+          )}
 
           <main className="w-full max-w-7xl mx-auto flex flex-col gap-6">
             {currentViewMode === 'staff' ? (

@@ -123,7 +123,10 @@ export const StaffView: React.FC<StaffViewProps> = ({
     return () => clearInterval(interval);
   }, [isCheckedIn, todayLog]);
 
-  const userTasks = deliverables.filter(d => d.empId === currentUser.id);
+  const myNormId = (currentUser.id || '').trim().toLowerCase();
+  const userTasks = deliverables.filter(
+    (d) => (d.empId || '').trim().toLowerCase() === myNormId
+  );
   const completedCount = userTasks.filter(t => t.progress >= 100).length;
   const avgProgress = userTasks.length > 0
     ? Math.round(userTasks.reduce((sum, t) => sum + t.progress, 0) / userTasks.length)
