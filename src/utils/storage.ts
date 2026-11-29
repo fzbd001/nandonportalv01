@@ -353,10 +353,11 @@ export function findActiveOrTodayLog(
 ): AttendanceLog | undefined {
   const nowMs = Date.now();
   const maxActiveAgeMs = 36 * 60 * 60 * 1000;
+  const targetEmp = (empId || '').trim().toLowerCase();
 
   const activeLogs = attendanceLogs
     .filter((a) => {
-      if (a.empId !== empId || !a.isCheckedIn) return false;
+      if ((a.empId || '').trim().toLowerCase() !== targetEmp || !a.isCheckedIn) return false;
       if (a.date === todayStr) return true;
       if (a.checkInTimestamp && nowMs - a.checkInTimestamp <= maxActiveAgeMs) return true;
       return false;
@@ -367,7 +368,9 @@ export function findActiveOrTodayLog(
     return activeLogs[0];
   }
 
-  return attendanceLogs.find((a) => a.empId === empId && a.date === todayStr);
+  return attendanceLogs.find(
+    (a) => (a.empId || '').trim().toLowerCase() === targetEmp && a.date === todayStr
+  );
 }
 
 export function generateInitialAttendance(): AttendanceLog[] {

@@ -42,6 +42,24 @@ export interface SupabaseStatus {
   message?: string;
 }
 
+// Track the most recent per-table Supabase error so partial failures (e.g. attendance_logs or studio_settings) are never silently hidden
+const lastTableErrors: Record<string, string | null> = {
+  users: null,
+  attendance_logs: null,
+  deliverables: null,
+  studio_settings: null
+};
+
+export function getLastSupabaseSyncError(): string | null {
+  return (
+    lastTableErrors.attendance_logs ||
+    lastTableErrors.studio_settings ||
+    lastTableErrors.deliverables ||
+    lastTableErrors.users ||
+    null
+  );
+}
+
 /**
  * Checks whether Supabase is reachable and the required tables are created
  */
@@ -135,13 +153,18 @@ export async function fetchAttendanceFromSupabase(): Promise<AttendanceLog[] | n
       .from('attendance_logs')
       .select('*')
       .order('date', { ascending: false })
-      .limit(2000);
+      .order('check_in_timestamp', { ascending: false })
+      .limit(1000);
     if (error) {
-      const fallback = await supabase.from('attendance_logs').select('*').limit(2000);
+      const fallback = await supabase.from('attendance_logs').select('*').limit(1000);
       data = fallback.data;
       error = fallback.error;
     }
-    if (error || !data) return null;
+    if (error || !data) {
+      lastTableErrors.attendance_logs = error?.message || 'Failed to read attendance_logs';
+      return null;
+    }
+    lastTableErrors.attendance_logs = null;
     return data.map((item: any) => ({
       id: item.id,
       empId: item.emp_id,
@@ -154,15 +177,24 @@ export async function fetchAttendanceFromSupabase(): Promise<AttendanceLog[] | n
       isCheckedIn: Boolean(item.is_checked_in),
       totalMinutes: Number(item.total_minutes) || 0
     }));
-  } catch {
+  } catch (err: unknown) {
+    lastTableErrors.attendance_logs = err instanceof Error ? err.message : String(err);
     return null;
   }
+}
+
+export interface SupabaseWriteResult {
+  ok: boolean;
+  error?: string;
 }
 
 /**
  * Upsert attendance log in Supabase with automatic retry so Check-In/Check-Out is never silently dropped
  */
-export async function upsertAttendanceInSupabase(log: AttendanceLog, maxAttempts = 3): Promise<boolean> {
+export async function upsertAttendanceInSupabase(
+  log: AttendanceLog,
+  maxAttempts = 3
+): Promise<SupabaseWriteResult> {
   const payload = {
     id: log.id,
     emp_id: log.empId,
@@ -170,24 +202,30 @@ export async function upsertAttendanceInSupabase(log: AttendanceLog, maxAttempts
     date: log.date,
     date_formatted: log.dateFormatted,
     check_in_time: log.checkInTime,
-    check_in_timestamp: log.checkInTimestamp,
+    check_in_timestamp: Math.round(Number(log.checkInTimestamp) || 0),
     check_out_time: log.checkOutTime,
-    is_checked_in: log.isCheckedIn,
-    total_minutes: log.totalMinutes
+    is_checked_in: Boolean(log.isCheckedIn),
+    total_minutes: Math.max(0, Math.round(Number(log.totalMinutes) || 0))
   };
 
+  let lastError = 'Unknown database error';
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       const { error } = await supabase.from('attendance_logs').upsert(payload);
-      if (!error) return true;
-    } catch {
-      // retry on transient network/pool hiccup
+      if (!error) {
+        lastTableErrors.attendance_logs = null;
+        return { ok: true };
+      }
+      lastError = error.message || error.code || lastError;
+    } catch (err: unknown) {
+      lastError = err instanceof Error ? err.message : String(err);
     }
     if (attempt < maxAttempts) {
-      await new Promise((resolve) => setTimeout(resolve, 1200 * attempt));
+      await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
     }
   }
-  return false;
+  lastTableErrors.attendance_logs = lastError;
+  return { ok: false, error: lastError };
 }
 
 /**
@@ -515,46 +553,76 @@ export async function fetchChatMessagesFromSupabase(): Promise<ChatMessage[] | n
   }
 }
 
+export interface ChatSaveResult {
+  messages: ChatMessage[];
+  saved: boolean;
+  error?: string;
+}
+
 /**
- * Fetch-merge-upsert a new Studio Chat message in Supabase safely across concurrent users
+ * Fetch-merge-upsert one or more Studio Chat messages in Supabase with 3x retry & error reporting
  */
 export async function appendChatMessageInSupabase(
-  newMessage: ChatMessage,
-  fallbackMessages: ChatMessage[] = []
-): Promise<ChatMessage[]> {
-  let remote: ChatMessage[] | null = null;
-  let readFailed = false;
-  try {
-    const { data, error } = await supabase
-      .from('studio_settings')
-      .select('value')
-      .eq('key', STUDIO_CHAT_SETTINGS_KEY)
-      .maybeSingle();
-    if (error) {
-      readFailed = true;
-    } else if (data?.value) {
-      const parsed = JSON.parse(data.value);
-      if (Array.isArray(parsed)) {
-        remote = mergeChatMessages([], parsed);
-      }
-    }
-  } catch {
-    readFailed = true;
-  }
-  const base = remote || fallbackMessages;
-  const merged = mergeChatMessages(base, [newMessage]);
-  if (!readFailed) {
+  newMessages: ChatMessage | ChatMessage[],
+  fallbackMessages: ChatMessage[] = [],
+  maxAttempts = 3
+): Promise<ChatSaveResult> {
+  const incomingList = Array.isArray(newMessages) ? newMessages : [newMessages];
+  let lastError = 'Unknown chat sync error';
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let remote: ChatMessage[] | null = null;
+    let readErrorMsg: string | null = null;
+
     try {
-      await supabase.from('studio_settings').upsert({
-        key: STUDIO_CHAT_SETTINGS_KEY,
-        value: JSON.stringify(merged),
-        updated_at: new Date().toISOString()
-      });
-    } catch {
-      // offline fallback
+      const { data, error } = await supabase
+        .from('studio_settings')
+        .select('value')
+        .eq('key', STUDIO_CHAT_SETTINGS_KEY)
+        .maybeSingle();
+
+      if (error) {
+        readErrorMsg = error.message || error.code || 'Read failed';
+      } else if (data?.value) {
+        const parsed = JSON.parse(data.value);
+        if (Array.isArray(parsed)) {
+          remote = mergeChatMessages([], parsed);
+        }
+      }
+    } catch (err: unknown) {
+      readErrorMsg = err instanceof Error ? err.message : String(err);
+    }
+
+    if (!readErrorMsg) {
+      const base = remote || fallbackMessages;
+      const merged = mergeChatMessages(base, incomingList);
+      try {
+        const { error: upsertError } = await supabase.from('studio_settings').upsert({
+          key: STUDIO_CHAT_SETTINGS_KEY,
+          value: JSON.stringify(merged),
+          updated_at: new Date().toISOString()
+        });
+        if (!upsertError) {
+          return { messages: merged, saved: true };
+        }
+        lastError = upsertError.message || upsertError.code || 'Write failed';
+      } catch (err: unknown) {
+        lastError = err instanceof Error ? err.message : String(err);
+      }
+    } else {
+      lastError = readErrorMsg;
+    }
+
+    if (attempt < maxAttempts) {
+      await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
     }
   }
-  return merged;
+
+  return {
+    messages: mergeChatMessages(fallbackMessages, incomingList),
+    saved: false,
+    error: lastError
+  };
 }
 
 export interface BundledStudioSettings {
@@ -566,12 +634,10 @@ export interface BundledStudioSettings {
 }
 
 /**
- * Fetch announcement, work locations, attendance meta, and Studio Chat in ONE single DB query
- * (avoids opening 4–5 parallel Postgres pool connections per client tab).
+ * Fetch lightweight operational settings (announcement, work locations, attendance meta, Studio Chat)
+ * in ONE single DB query — never bundles bulky base64 studio_logo so chat & attendance stay fast.
  */
-export async function fetchBundledStudioSettingsFromSupabase(
-  includeLogo = false
-): Promise<BundledStudioSettings | null> {
+export async function fetchBundledStudioSettingsFromSupabase(): Promise<BundledStudioSettings | null> {
   try {
     const keys = [
       'studio_announcement',
@@ -579,15 +645,16 @@ export async function fetchBundledStudioSettingsFromSupabase(
       'attendance_meta_v1',
       STUDIO_CHAT_SETTINGS_KEY
     ];
-    if (includeLogo) {
-      keys.push('studio_logo');
-    }
     const { data, error } = await supabase
       .from('studio_settings')
       .select('key, value')
       .in('key', keys);
 
-    if (error || !data) return null;
+    if (error || !data) {
+      lastTableErrors.studio_settings = error?.message || 'Failed to read studio_settings';
+      return null;
+    }
+    lastTableErrors.studio_settings = null;
 
     const map = new Map<string, string>();
     data.forEach((row: any) => {
@@ -642,10 +709,10 @@ export async function fetchBundledStudioSettingsFromSupabase(
       announcement: map.get('studio_announcement') ?? null,
       workLocations,
       attendanceMeta,
-      chatMessages,
-      logo: includeLogo ? (map.get('studio_logo') ?? null) : undefined
+      chatMessages
     };
-  } catch {
+  } catch (err: unknown) {
+    lastTableErrors.studio_settings = err instanceof Error ? err.message : String(err);
     return null;
   }
 }

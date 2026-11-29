@@ -34,7 +34,9 @@ import {
   fetchBundledStudioSettingsFromSupabase,
   fetchChatMessagesFromSupabase,
   fetchDeliverablesFromSupabase,
+  fetchStudioLogoFromSupabase,
   fetchUsersFromSupabase,
+  getLastSupabaseSyncError,
   saveStudioAnnouncementInSupabase,
   saveStudioLogoInSupabase,
   StudioAttendanceBroadcastPayload,
@@ -254,6 +256,36 @@ export default function App() {
   const hasSyncedLogoRef = useRef(false);
   const retryTimerRef = useRef<number | null>(null);
   const pendingAttendanceRef = useRef<Map<string, { log: AttendanceLog; savedAt: number; synced: boolean }>>(new Map());
+  const pendingChatMessagesRef = useRef<Map<string, ChatMessage>>(new Map());
+  const chatMessagesRef = useRef<ChatMessage[]>(chatMessages);
+
+  useEffect(() => {
+    chatMessagesRef.current = chatMessages;
+  }, [chatMessages]);
+
+  const flushPendingChatMessages = async (): Promise<boolean> => {
+    const pendingList = Array.from(pendingChatMessagesRef.current.values());
+    if (pendingList.length === 0) return true;
+    const res = await appendChatMessageInSupabase(pendingList, chatMessagesRef.current, 3);
+    if (res.saved) {
+      pendingList.forEach((m) => pendingChatMessagesRef.current.delete(m.id));
+      setChatMessages((prev) => mergeChatMessages(prev, res.messages));
+      setSupabaseStatus((prev) =>
+        prev.connected && prev.tablesReady
+          ? prev
+          : { connected: true, tablesReady: true, message: 'Connected to Supabase.' }
+      );
+      return true;
+    }
+    if (res.error) {
+      setSupabaseStatus({
+        connected: false,
+        tablesReady: false,
+        message: `Chat sync error: ${res.error}`
+      });
+    }
+    return false;
+  };
 
   const persistAndBroadcastAttendance = async (
     log: AttendanceLog,
@@ -309,14 +341,27 @@ export default function App() {
     }
 
     // 2. Save critical attendance_logs row FIRST (with 3x retry) before touching settings rows
-    const saved = await upsertAttendanceInSupabase(log, 3);
+    const writeRes = await upsertAttendanceInSupabase(log, 3);
     const currentPending = pendingAttendanceRef.current.get(log.id);
     if (currentPending && currentPending.savedAt === nowMs) {
       pendingAttendanceRef.current.set(log.id, {
         log,
         savedAt: nowMs,
-        synced: saved
+        synced: writeRes.ok
       });
+    }
+    if (!writeRes.ok && writeRes.error) {
+      setSupabaseStatus({
+        connected: false,
+        tablesReady: false,
+        message: `Attendance save error: ${writeRes.error}`
+      });
+    } else if (writeRes.ok) {
+      setSupabaseStatus((prev) =>
+        prev.connected && prev.tablesReady
+          ? prev
+          : { connected: true, tablesReady: true, message: 'Connected to Supabase.' }
+      );
     }
 
     // 3. Sequentially save metadata & work location (1 DB query at a time, never bursts pool)
@@ -352,13 +397,6 @@ export default function App() {
 
   const applyBundledSettings = (bundled: Awaited<ReturnType<typeof fetchBundledStudioSettingsFromSupabase>>) => {
     if (!bundled) return false;
-    if (bundled.logo !== undefined) {
-      hasSyncedLogoRef.current = true;
-      if (bundled.logo !== null) {
-        setSavedLogo(bundled.logo);
-        safeSetStorage(STORAGE_KEYS.LOGO, bundled.logo);
-      }
-    }
     if (bundled.announcement) {
       setAnnouncement(bundled.announcement);
       safeSetStorage(STORAGE_KEYS.ANNOUNCEMENT, bundled.announcement);
@@ -386,16 +424,20 @@ export default function App() {
     try {
       let anySuccess = false;
       const shouldFetchUsers = fullSync || !hasSyncedUsersRef.current;
-      const shouldFetchLogo = fullSync || !hasSyncedLogoRef.current;
 
       // Retry any previously unsynced local Check-In / Check-Out before reading remote rows
       for (const [id, entry] of Array.from(pendingAttendanceRef.current.entries())) {
         if (!entry.synced) {
-          const ok = await upsertAttendanceInSupabase(entry.log, 2);
-          if (ok) {
+          const res = await upsertAttendanceInSupabase(entry.log, 2);
+          if (res.ok) {
             pendingAttendanceRef.current.set(id, { ...entry, synced: true, savedAt: Date.now() });
           }
         }
+      }
+
+      // Retry any unsynced Studio Chat messages before reading remote rows
+      if (pendingChatMessagesRef.current.size > 0) {
+        await flushPendingChatMessages();
       }
 
       if (shouldFetchUsers) {
@@ -408,7 +450,7 @@ export default function App() {
       }
 
       const dbLogs = await fetchAttendanceFromSupabase();
-      if (dbLogs && dbLogs.length > 0) {
+      if (dbLogs !== null) {
         const nowMs = Date.now();
         // Protect fresh/unsynced local Check-In/Check-Out rows from being reverted by an in-flight stale read
         const mergedById = new Map<string, AttendanceLog>();
@@ -420,7 +462,9 @@ export default function App() {
             pendingAttendanceRef.current.delete(id);
           }
         }
-        setAttendanceLogs(Array.from(mergedById.values()));
+        if (mergedById.size > 0) {
+          setAttendanceLogs(Array.from(mergedById.values()));
+        }
         anySuccess = true;
       }
 
@@ -430,12 +474,35 @@ export default function App() {
         anySuccess = true;
       }
 
-      const bundled = await fetchBundledStudioSettingsFromSupabase(shouldFetchLogo);
+      // Lightweight settings bundle ONLY (never includes bulky studio_logo)
+      const bundled = await fetchBundledStudioSettingsFromSupabase();
       if (applyBundledSettings(bundled)) {
         anySuccess = true;
       }
 
-      if (anySuccess) {
+      // Fetch optional custom studio_logo separately at most once (built-in ./favicon.png already renders immediately)
+      if (!hasSyncedLogoRef.current) {
+        hasSyncedLogoRef.current = true;
+        fetchStudioLogoFromSupabase()
+          .then((remoteLogo) => {
+            if (remoteLogo) {
+              setSavedLogo(remoteLogo);
+              safeSetStorage(STORAGE_KEYS.LOGO, remoteLogo);
+            }
+          })
+          .catch(() => {
+            // default ./favicon.png remains visible
+          });
+      }
+
+      const tableError = getLastSupabaseSyncError();
+      if (tableError) {
+        setSupabaseStatus({
+          connected: false,
+          tablesReady: false,
+          message: tableError
+        });
+      } else if (anySuccess) {
         if (retryTimerRef.current !== null) {
           window.clearTimeout(retryTimerRef.current);
           retryTimerRef.current = null;
@@ -685,6 +752,7 @@ export default function App() {
             'Office';
           if (effectiveLoc !== 'Office') return null;
 
+          const isOwnActiveShift = Boolean(currentUser && !currentUser.isBoss && currentUser.id === log.empId);
           const priorMins = log.totalMinutes || 0;
           const alreadyHitSystemLogout =
             Boolean(dayMeta?.systemLogout) || priorMins >= OFFICE_MAX_SHIFT_MINUTES;
@@ -693,7 +761,9 @@ export default function App() {
             : Math.max(1, OFFICE_MAX_SHIFT_MINUTES - priorMins);
           const allowedSessionMs = allowedSessionMinutes * 60 * 1000;
 
-          if (nowMs - log.checkInTimestamp < allowedSessionMs) return null;
+          // Only enforce exact 9h cutoff on the employee's own PC; on other PCs (e.g. Boss) add a 3-hour clock-skew safety buffer
+          const skewBufferMs = isOwnActiveShift ? 0 : 3 * 60 * 60 * 1000;
+          if (nowMs - log.checkInTimestamp < allowedSessionMs + skewBufferMs) return null;
           return { log, targetDate, allowedSessionMinutes, allowedSessionMs };
         })
         .filter((entry): entry is { log: AttendanceLog; targetDate: string; allowedSessionMinutes: number; allowedSessionMs: number } => Boolean(entry));
@@ -1618,6 +1688,9 @@ export default function App() {
 
   const handleRefreshChat = async () => {
     try {
+      if (pendingChatMessagesRef.current.size > 0) {
+        await flushPendingChatMessages();
+      }
       const remote = await fetchChatMessagesFromSupabase();
       if (remote) {
         setChatMessages((prev) => {
@@ -1637,6 +1710,33 @@ export default function App() {
       await runCloudSync(false);
     }
   };
+
+  // Fast 4-second live chat sync while Studio Chat modal is open (1 lightweight single-row query)
+  useEffect(() => {
+    if (!isChatModalOpen || !currentUser) return;
+    const chatPoll = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      if (pendingChatMessagesRef.current.size > 0) {
+        flushPendingChatMessages();
+        return;
+      }
+      fetchChatMessagesFromSupabase()
+        .then((remote) => {
+          if (remote) {
+            setChatMessages((prev) => {
+              const merged = mergeChatMessages(prev, remote);
+              markChatAsReadForCurrentUser(merged);
+              return merged;
+            });
+          }
+        })
+        .catch(() => {
+          // ignore transient poll hiccup
+        });
+    }, 4000);
+
+    return () => window.clearInterval(chatPoll);
+  }, [isChatModalOpen, currentUser?.id]);
 
   const handleOpenChatModal = () => {
     setIsChatModalOpen(true);
@@ -1664,6 +1764,9 @@ export default function App() {
       createdAt: nowTs
     };
 
+    // Track in pending queue until confirmed persisted in Supabase
+    pendingChatMessagesRef.current.set(newMsg.id, newMsg);
+
     // Optimistic local state update (idempotent by id)
     setChatMessages((prev) => mergeChatMessages(prev, [newMsg]));
     setChatLastReadByUser((prev) => ({
@@ -1684,12 +1787,10 @@ export default function App() {
         });
     }
 
-    // Authoritative persistence in Supabase
-    appendChatMessageInSupabase(newMsg, chatMessages)
-      .then((merged) => setChatMessages((prev) => mergeChatMessages(prev, merged)))
-      .catch(() => {
-        // offline fallback
-      });
+    // Authoritative persistence in Supabase with 3x retry & automatic pending queue flush
+    flushPendingChatMessages().catch(() => {
+      // retried automatically on next 4s/20s sync
+    });
 
     // Express API sync fallback
     fetch('/api/chat', {
