@@ -81,52 +81,81 @@ export async function checkSupabaseStatus(): Promise<SupabaseStatus> {
 }
 
 /**
- * Fetch all users from Supabase with fallback
+ * Fetch all users from Supabase with 3x retry
  */
-export async function fetchUsersFromSupabase(): Promise<User[] | null> {
-  try {
-    const { data, error } = await supabase.from('users').select('*');
-    if (error || !data) return null;
-    return data.map((item: any) => ({
-      id: item.id,
-      name: item.name,
-      role: item.role,
-      isBoss: Boolean(item.is_boss),
-      password: item.password
-    }));
-  } catch {
-    return null;
+export async function fetchUsersFromSupabase(maxAttempts = 3): Promise<User[] | null> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const { data, error } = await supabase.from('users').select('*');
+      if (!error && data) {
+        lastTableErrors.users = null;
+        return data.map((item: any) => ({
+          id: item.id,
+          name: item.name,
+          role: item.role,
+          isBoss: Boolean(item.is_boss),
+          password: item.password
+        }));
+      }
+      lastTableErrors.users = error?.message || 'Failed to read users';
+    } catch (err: unknown) {
+      lastTableErrors.users = err instanceof Error ? err.message : String(err);
+    }
+    if (attempt < maxAttempts) {
+      await new Promise((resolve) => setTimeout(resolve, 600 * attempt));
+    }
   }
+  return null;
 }
 
 /**
- * Save / Upsert user in Supabase
+ * Save / Upsert user in Supabase with 3x retry
  */
-export async function upsertUserInSupabase(user: User): Promise<boolean> {
-  try {
-    const { error } = await supabase.from('users').upsert({
-      id: user.id,
-      name: user.name,
-      role: user.role,
-      is_boss: user.isBoss,
-      password: user.password
-    });
-    return !error;
-  } catch {
-    return false;
+export async function upsertUserInSupabase(user: User, maxAttempts = 3): Promise<boolean> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const { error } = await supabase.from('users').upsert({
+        id: user.id,
+        name: user.name,
+        role: user.role,
+        is_boss: user.isBoss,
+        password: user.password
+      });
+      if (!error) {
+        lastTableErrors.users = null;
+        return true;
+      }
+      lastTableErrors.users = error.message || 'Failed to save user';
+    } catch (err: unknown) {
+      lastTableErrors.users = err instanceof Error ? err.message : String(err);
+    }
+    if (attempt < maxAttempts) {
+      await new Promise((resolve) => setTimeout(resolve, 800 * attempt));
+    }
   }
+  return false;
 }
 
 /**
- * Delete user from Supabase
+ * Delete user from Supabase with 3x retry
  */
-export async function deleteUserFromSupabase(userId: string): Promise<boolean> {
-  try {
-    const { error } = await supabase.from('users').delete().eq('id', userId);
-    return !error;
-  } catch {
-    return false;
+export async function deleteUserFromSupabase(userId: string, maxAttempts = 3): Promise<boolean> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const { error } = await supabase.from('users').delete().eq('id', userId);
+      if (!error) {
+        lastTableErrors.users = null;
+        return true;
+      }
+      lastTableErrors.users = error.message || 'Failed to delete user';
+    } catch (err: unknown) {
+      lastTableErrors.users = err instanceof Error ? err.message : String(err);
+    }
+    if (attempt < maxAttempts) {
+      await new Promise((resolve) => setTimeout(resolve, 800 * attempt));
+    }
   }
+  return false;
 }
 
 /**

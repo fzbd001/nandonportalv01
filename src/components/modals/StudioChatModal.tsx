@@ -110,28 +110,81 @@ export const StudioChatModal: React.FC<StudioChatModalProps> = ({
     setTimeout(() => inputRef.current?.focus(), 40);
   };
 
-  const onlineIds = useMemo(() => {
+  const directoryUsers = useMemo(() => {
     const today = getTodayDateString();
-    const presenceIds = new Set(onlineUsers.map((u) => u.id));
-    const set = new Set<string>();
+    const nowMs = Date.now();
+    const maxActiveAgeMs = 36 * 60 * 60 * 1000;
+    const byNormId = new Map<string, User>();
 
     users.forEach((u) => {
+      if (u && u.id) {
+        byNormId.set(u.id.trim().toLowerCase(), u);
+      }
+    });
+
+    // Include any currently Checked-In staff from attendanceLogs even if users roster hasn't refreshed yet
+    attendanceLogs.forEach((log) => {
+      if (!log || !log.empId || !log.isCheckedIn) return;
+      const isRecentActive =
+        log.date === today ||
+        (log.checkInTimestamp > 0 && nowMs - log.checkInTimestamp <= maxActiveAgeMs);
+      if (!isRecentActive) return;
+      const normId = log.empId.trim().toLowerCase();
+      if (!byNormId.has(normId)) {
+        byNormId.set(normId, {
+          id: log.empId,
+          name: log.staffName || log.empId,
+          role: 'Studio Team',
+          isBoss: false,
+          password: ''
+        });
+      }
+    });
+
+    // Include any live Realtime Presence user not yet in users roster
+    onlineUsers.forEach((ou) => {
+      if (!ou || !ou.id) return;
+      const normId = ou.id.trim().toLowerCase();
+      if (!byNormId.has(normId)) {
+        byNormId.set(normId, {
+          id: ou.id,
+          name: ou.name || ou.id,
+          role: ou.role || (ou.isBoss ? 'Creative Director & Boss' : 'Studio Team'),
+          isBoss: Boolean(ou.isBoss),
+          password: ''
+        });
+      }
+    });
+
+    return Array.from(byNormId.values());
+  }, [users, attendanceLogs, onlineUsers]);
+
+  const onlineIds = useMemo(() => {
+    const today = getTodayDateString();
+    const presenceNormIds = new Set(onlineUsers.map((u) => (u.id || '').trim().toLowerCase()));
+    const set = new Set<string>();
+
+    directoryUsers.forEach((u) => {
+      const normId = u.id.trim().toLowerCase();
       const log = findActiveOrTodayLog(attendanceLogs, u.id, today);
       if (log?.isCheckedIn) {
         // Every Checked-In (Active) employee is shown Online in Studio Chat
-        set.add(u.id);
-      } else if (u.isBoss && (presenceIds.has(u.id) || currentUser.id === u.id)) {
+        set.add(normId);
+      } else if (
+        u.isBoss &&
+        (presenceNormIds.has(normId) || currentUser.id.trim().toLowerCase() === normId)
+      ) {
         // Boss appears Online whenever active in the portal
-        set.add(u.id);
+        set.add(normId);
       }
     });
 
     return set;
-  }, [users, attendanceLogs, onlineUsers, currentUser.id]);
+  }, [directoryUsers, attendanceLogs, onlineUsers, currentUser.id]);
 
   const { onlineMembers, offlineMembers } = useMemo(() => {
     const q = memberQuery.trim().toLowerCase();
-    const filtered = users.filter((u) => {
+    const filtered = directoryUsers.filter((u) => {
       if (!q) return true;
       return (
         u.name.toLowerCase().includes(q) ||
@@ -142,20 +195,20 @@ export const StudioChatModal: React.FC<StudioChatModalProps> = ({
 
     const sortMembers = (a: User, b: User) => {
       if (a.isBoss !== b.isBoss) return a.isBoss ? -1 : 1;
-      if (a.id === currentUser.id) return -1;
-      if (b.id === currentUser.id) return 1;
+      if (a.id.trim().toLowerCase() === currentUser.id.trim().toLowerCase()) return -1;
+      if (b.id.trim().toLowerCase() === currentUser.id.trim().toLowerCase()) return 1;
       return a.name.localeCompare(b.name);
     };
 
-    const online = filtered.filter((u) => onlineIds.has(u.id)).sort(sortMembers);
-    const offline = filtered.filter((u) => !onlineIds.has(u.id)).sort(sortMembers);
+    const online = filtered.filter((u) => onlineIds.has(u.id.trim().toLowerCase())).sort(sortMembers);
+    const offline = filtered.filter((u) => !onlineIds.has(u.id.trim().toLowerCase())).sort(sortMembers);
     return { onlineMembers: online, offlineMembers: offline };
-  }, [users, memberQuery, onlineIds, currentUser.id]);
+  }, [directoryUsers, memberQuery, onlineIds, currentUser.id]);
 
-  const onlineCount = users.filter((u) => onlineIds.has(u.id)).length;
+  const onlineCount = directoryUsers.filter((u) => onlineIds.has(u.id.trim().toLowerCase())).length;
 
   const renderMemberRow = (member: User, isOnline: boolean) => {
-    const isSelf = member.id === currentUser.id;
+    const isSelf = member.id.trim().toLowerCase() === currentUser.id.trim().toLowerCase();
     const initial = (member.name || '?').charAt(0).toUpperCase();
     return (
       <button
@@ -236,7 +289,7 @@ export const StudioChatModal: React.FC<StudioChatModalProps> = ({
                   Studio Chat
                 </h3>
                 <p className="text-[11px] font-medium text-slate-500 truncate">
-                  {onlineCount} online · {users.length} members
+                  {onlineCount} online · {directoryUsers.length} members
                 </p>
               </div>
             </div>
@@ -311,7 +364,7 @@ export const StudioChatModal: React.FC<StudioChatModalProps> = ({
               </div>
               <span
                 className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full ring-2 ring-white ${
-                  onlineIds.has(currentUser.id) ? 'bg-emerald-500' : 'bg-slate-300'
+                  onlineIds.has(currentUser.id.trim().toLowerCase()) ? 'bg-emerald-500' : 'bg-slate-300'
                 }`}
               ></span>
             </div>
@@ -436,7 +489,9 @@ export const StudioChatModal: React.FC<StudioChatModalProps> = ({
                     prevMsg!.senderId === msg.senderId &&
                     Math.abs((msg.createdAt || 0) - (prevMsg!.createdAt || 0)) < 4 * 60 * 1000;
 
-                  const matchedUser = users.find((u) => u.id === msg.senderId);
+                  const matchedUser = directoryUsers.find(
+                    (u) => u.id.trim().toLowerCase() === (msg.senderId || '').trim().toLowerCase()
+                  );
                   const displayName = matchedUser ? matchedUser.name : msg.senderName;
                   const displayRole = matchedUser ? matchedUser.role : msg.senderRole;
                   const senderIsBoss = matchedUser ? matchedUser.isBoss : msg.isBoss;

@@ -254,6 +254,7 @@ export default function App() {
 
   const isSyncingRef = useRef(false);
   const lastSyncAtRef = useRef(0);
+  const lastUsersSyncAtRef = useRef(0);
   const hasSyncedUsersRef = useRef(false);
   const hasSyncedLogoRef = useRef(false);
   const retryTimerRef = useRef<number | null>(null);
@@ -514,7 +515,8 @@ export default function App() {
 
     try {
       let anySuccess = false;
-      const shouldFetchUsers = fullSync || !hasSyncedUsersRef.current;
+      const shouldFetchUsers =
+        fullSync || !hasSyncedUsersRef.current || Date.now() - lastUsersSyncAtRef.current > 45000;
 
       // Retry any unsynced Studio Chat messages before reading remote rows
       if (pendingChatMessagesRef.current.size > 0) {
@@ -526,6 +528,7 @@ export default function App() {
         if (dbUsers && dbUsers.length > 0) {
           setUsers(dbUsers);
           hasSyncedUsersRef.current = true;
+          lastUsersSyncAtRef.current = Date.now();
           anySuccess = true;
         }
       }
@@ -2004,13 +2007,32 @@ export default function App() {
     }));
   };
 
-  const syncLatestAttendanceForChat = async () => {
+  const syncLatestAttendanceForChat = async (includeUsers = false) => {
+    if (includeUsers || Date.now() - lastUsersSyncAtRef.current > 30000) {
+      const dbUsers = await fetchUsersFromSupabase();
+      if (dbUsers && dbUsers.length > 0) {
+        setUsers(dbUsers);
+        hasSyncedUsersRef.current = true;
+        lastUsersSyncAtRef.current = Date.now();
+      }
+    }
     const dbLogs = await fetchAttendanceFromSupabase();
     if (dbLogs !== null) {
       const nowMs = Date.now();
       const mergedById = new Map<string, AttendanceLog>();
       dbLogs.forEach((l) => mergedById.set(l.id, l));
       for (const [id, entry] of Array.from(pendingAttendanceRef.current.entries())) {
+        const entryEmp = (entry.log.empId || '').trim().toLowerCase();
+        const matchingRemoteRows = dbLogs.filter(
+          (r) =>
+            r.id === id ||
+            ((r.empId || '').trim().toLowerCase() === entryEmp && r.date === entry.log.date)
+        );
+        const remoteNewer = matchingRemoteRows.some((r) => isRemoteLogNewerThanLocal(r, entry.log));
+        if (remoteNewer) {
+          pendingAttendanceRef.current.delete(id);
+          continue;
+        }
         if (!entry.synced || nowMs - entry.savedAt < 20000) {
           mergedById.set(id, entry.log);
         }
@@ -2039,12 +2061,12 @@ export default function App() {
             : { connected: true, tablesReady: true, message: 'Connected to Supabase.' }
         );
       } else {
-        await runCloudSync(false);
+        await runCloudSync(true);
         return;
       }
-      await syncLatestAttendanceForChat();
+      await syncLatestAttendanceForChat(true);
     } catch {
-      await runCloudSync(false);
+      await runCloudSync(true);
     }
   };
 
