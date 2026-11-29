@@ -1213,20 +1213,6 @@ export default function App() {
       return;
     }
 
-    // Check Supabase for any existing rows for (empId, today) so Boss ALWAYS updates the exact row ID the employee created (never leaves a stale Checked-Out duplicate)
-    let remoteTodayLogs: AttendanceLog[] = [];
-    try {
-      const fetched = await fetchEmployeeDateAttendanceFromSupabase(empId, today);
-      if (fetched && fetched.length > 0) {
-        remoteTodayLogs = fetched;
-        if (!existingLog) {
-          existingLog = fetched[0];
-        }
-      }
-    } catch {
-      // proceed with local state if transient read fails
-    }
-
     const todayLoc: WorkLocation = getPersistentWorkLocation(workLocations, empId, today) || 'Office';
 
     // Preserve all completed sessions from earlier today so daily total time adds up cleanly
@@ -1279,8 +1265,6 @@ export default function App() {
         [key]: nextDayMeta
       }
     };
-    pendingDayMetaRef.current.set(key, { meta: nextDayMeta, savedAt: nowTs });
-    setAttendanceMeta(nextMetaStore);
 
     const primaryExisting = existingLog;
     const resumedLog: AttendanceLog = primaryExisting
@@ -1309,7 +1293,9 @@ export default function App() {
           totalMinutes: priorCompletedMins
         };
 
-    // Replace all local rows for (empId, today) with the single active resumedLog
+    // 1. Instant 0ms UI update on Boss console (no waiting on Supabase round-trip)
+    pendingDayMetaRef.current.set(key, { meta: nextDayMeta, savedAt: nowTs });
+    setAttendanceMeta(nextMetaStore);
     setAttendanceLogs((prev) => {
       const others = prev.filter(
         (a) => !((a.empId || '').trim().toLowerCase() === targetEmp && a.date === today)
@@ -1319,8 +1305,8 @@ export default function App() {
 
     playChime();
 
-    // Persist & broadcast primary resumedLog + dayMeta (with 3x retry + post-commit confirmation broadcast)
-    await persistAndBroadcastAttendance(resumedLog, {
+    // 2. Instant WebSocket broadcast + background Supabase persistence (with 3x retry & duplicate-row cleanup)
+    const persistPromise = persistAndBroadcastAttendance(resumedLog, {
       dayMeta: {
         empId,
         date: today,
@@ -1329,16 +1315,22 @@ export default function App() {
       }
     });
 
-    // If any duplicate rows existed for (empId, today) in Supabase, also mark them active so no client reads a stale Checked-Out row
-    const duplicateRemoteIds = new Set<string>();
-    [...localTodayLogs, ...remoteTodayLogs].forEach((r) => {
-      if (r.id !== resumedLog.id) duplicateRemoteIds.add(r.id);
-    });
-    for (const dupId of Array.from(duplicateRemoteIds)) {
-      await upsertAttendanceInSupabase({ ...resumedLog, id: dupId }, 2).catch(() => {
-        // ignore duplicate sync error
+    // Check for any duplicate rows for (empId, today) in Supabase in parallel so no stale Checked-Out row remains
+    const dedupePromise = fetchEmployeeDateAttendanceFromSupabase(empId, today)
+      .then(async (remoteTodayLogs) => {
+        const duplicateIds = new Set<string>();
+        [...localTodayLogs, ...(remoteTodayLogs || [])].forEach((r) => {
+          if (r && r.id && r.id !== resumedLog.id) duplicateIds.add(r.id);
+        });
+        for (const dupId of Array.from(duplicateIds)) {
+          await upsertAttendanceInSupabase({ ...resumedLog, id: dupId }, 2).catch(() => {
+            // ignore duplicate sync error
+          });
+        }
+      })
+      .catch(() => {
+        // ignore transient read failure
       });
-    }
 
     fetch('/api/attendance/check-in', {
       method: 'POST',
@@ -1347,6 +1339,8 @@ export default function App() {
     }).catch(() => {
       // offline fallback
     });
+
+    await Promise.allSettled([persistPromise, dedupePromise]);
   };
 
   // Attendance handlers

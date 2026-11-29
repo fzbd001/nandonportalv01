@@ -38,8 +38,21 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [justApprovedMap, setJustApprovedMap] = useState<Record<string, boolean>>({});
   const [, setLiveTick] = useState(0);
   const today = getTodayDateString();
+
+  const handleBossApproveClick = (empId: string) => {
+    setJustApprovedMap((prev) => ({ ...prev, [empId]: true }));
+    onToggleReCheckInPermission(empId, true);
+    window.setTimeout(() => {
+      setJustApprovedMap((prev) => {
+        const next = { ...prev };
+        delete next[empId];
+        return next;
+      });
+    }, 2400);
+  };
 
   // Keep live shift durations ticking smoothly on the Director Console
   useEffect(() => {
@@ -300,8 +313,15 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
                     ? Math.round(staffTasks.reduce((acc, t) => acc + t.progress, 0) / totalTasks)
                     : 0;
 
+                  const isJustApproved = Boolean(justApprovedMap[staff.id]);
+
                   return (
-                    <tr key={staff.id} className="hover:bg-white/70 transition-colors">
+                    <tr
+                      key={staff.id}
+                      className={`transition-colors ${
+                        isJustApproved ? 'bg-emerald-50/70' : 'hover:bg-white/70'
+                      }`}
+                    >
                       <td className="py-3.5 px-4">
                         <div className="flex items-center gap-3">
                           <div className="w-9 h-9 rounded-full bg-slate-900 text-white font-bold flex items-center justify-center text-xs shadow-sm flex-shrink-0">
@@ -415,16 +435,22 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
                       </td>
                       <td className="py-3.5 px-4 text-right whitespace-nowrap">
                         <div className="inline-flex items-center justify-end gap-2">
-                          {canBossApprove && (
+                          {canBossApprove && !isJustApproved && (
                             <button
                               type="button"
-                              onClick={() => onToggleReCheckInPermission(staff.id, true)}
+                              onClick={() => handleBossApproveClick(staff.id)}
                               title="Boss Approve — immediately sets employee back to Active Checked In status"
-                              className="px-3.5 py-1.5 rounded-full text-xs font-bold bg-amber-500 hover:bg-emerald-600 text-white shadow-xs transition-all cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap"
+                              className="px-3.5 py-1.5 rounded-full text-xs font-bold bg-amber-500 hover:bg-emerald-600 active:scale-95 text-white shadow-xs transition-all cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap"
                             >
                               <i className="fa-solid fa-unlock-keyhole text-[10px]"></i>
                               <span>Boss Approve</span>
                             </button>
+                          )}
+                          {isJustApproved && (
+                            <span className="px-3.5 py-1.5 rounded-full text-xs font-bold bg-emerald-600 text-white shadow-xs inline-flex items-center gap-1.5 whitespace-nowrap">
+                              <i className="fa-solid fa-check text-[10px]"></i>
+                              <span>Approved</span>
+                            </span>
                           )}
                           <button
                             onClick={() => onInspectUser(staff)}
