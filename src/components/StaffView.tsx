@@ -26,6 +26,7 @@ interface StaffViewProps {
   deliverables: Deliverable[];
   onCheckIn: () => void;
   onCheckOut: () => void;
+  onCheckBossApproval?: () => Promise<void> | void;
   onSubmitDeliverable: (category: string, title: string, notes: string, progress: number) => void;
   onAdjustProgress: (taskId: string, delta: number) => void;
   onToggleCompleted: (taskId: string) => void;
@@ -43,6 +44,7 @@ export const StaffView: React.FC<StaffViewProps> = ({
   deliverables,
   onCheckIn,
   onCheckOut,
+  onCheckBossApproval,
   onSubmitDeliverable,
   onAdjustProgress,
   onToggleCompleted,
@@ -53,6 +55,17 @@ export const StaffView: React.FC<StaffViewProps> = ({
   const [taskNotes, setTaskNotes] = useState('');
   const [taskProgress, setTaskProgress] = useState(25);
   const [activeDurationText, setActiveDurationText] = useState('0h 00m active duty');
+  const [isCheckingApproval, setIsCheckingApproval] = useState(false);
+
+  const handleCheckApprovalClick = async () => {
+    if (!onCheckBossApproval || isCheckingApproval) return;
+    setIsCheckingApproval(true);
+    try {
+      await onCheckBossApproval();
+    } finally {
+      window.setTimeout(() => setIsCheckingApproval(false), 500);
+    }
+  };
 
   const isCheckedIn = Boolean(todayLog?.isCheckedIn);
   const effectiveLocation: WorkLocation = todayWorkLocation || 'Office';
@@ -224,19 +237,45 @@ export const StaffView: React.FC<StaffViewProps> = ({
 
         {/* Policy & Permission Notice Strip */}
         {isSystemLogoutToday && (
-          <div className="p-3 rounded-2xl bg-rose-50/90 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center gap-2.5">
-            <i className="fa-solid fa-power-off text-rose-600 flex-shrink-0"></i>
-            <span>
-              <strong>System Logout (9-Hour Office Limit):</strong> You were automatically checked out after 9 hours. Contact your Studio Director (Boss) — once Boss grants permission, your shift will be automatically restored to Checked In.
-            </span>
+          <div className="p-3 rounded-2xl bg-rose-50/90 border border-rose-200 text-rose-800 text-xs font-semibold flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 flex-1 min-w-[220px]">
+              <i className="fa-solid fa-power-off text-rose-600 flex-shrink-0"></i>
+              <span>
+                <strong>System Logout (9-Hour Office Limit):</strong> You were automatically checked out after 9 hours. Contact your Studio Director (Boss) — once Boss grants permission, your shift will be automatically restored to Checked In.
+              </span>
+            </div>
+            {onCheckBossApproval && (
+              <button
+                type="button"
+                onClick={handleCheckApprovalClick}
+                disabled={isCheckingApproval}
+                className="px-3.5 py-1.5 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold flex items-center gap-1.5 flex-shrink-0 transition-colors cursor-pointer disabled:opacity-60"
+              >
+                <i className={`fa-solid fa-arrows-rotate text-[10px] ${isCheckingApproval ? 'animate-spin' : ''}`}></i>
+                <span>{isCheckingApproval ? 'Checking...' : 'Check Approval'}</span>
+              </button>
+            )}
           </div>
         )}
         {!isSystemLogoutToday && isOfficeReCheckInBlocked && (
-          <div className="p-3 rounded-2xl bg-amber-50/90 border border-amber-200 text-amber-900 text-xs font-semibold flex items-center gap-2.5">
-            <i className="fa-solid fa-shield-halved text-amber-600 flex-shrink-0"></i>
-            <span>
-              <strong>Boss Permission Needed:</strong> Multiple check-ins from Office are locked after Check-Out. Contact your Studio Director (Boss) — once approved, you will be automatically set back to Checked In (no need to Check In again) and your total shift time for today will keep adding up until you Check Out at the end of office time.
-            </span>
+          <div className="p-3 rounded-2xl bg-amber-50/90 border border-amber-200 text-amber-900 text-xs font-semibold flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 flex-1 min-w-[220px]">
+              <i className="fa-solid fa-shield-halved text-amber-600 flex-shrink-0"></i>
+              <span>
+                <strong>Boss Permission Needed:</strong> Multiple check-ins from Office are locked after Check-Out. Contact your Studio Director (Boss) — once approved, you will be automatically set back to Checked In (no need to Check In again) and your total shift time for today will keep adding up until you Check Out at the end of office time.
+              </span>
+            </div>
+            {onCheckBossApproval && (
+              <button
+                type="button"
+                onClick={handleCheckApprovalClick}
+                disabled={isCheckingApproval}
+                className="px-3.5 py-1.5 rounded-full bg-amber-600 hover:bg-emerald-600 text-white text-[11px] font-bold flex items-center gap-1.5 flex-shrink-0 transition-colors cursor-pointer disabled:opacity-60"
+              >
+                <i className={`fa-solid fa-arrows-rotate text-[10px] ${isCheckingApproval ? 'animate-spin' : ''}`}></i>
+                <span>{isCheckingApproval ? 'Checking...' : 'Check Approval'}</span>
+              </button>
+            )}
           </div>
         )}
         {!currentUser.isBoss && effectiveLocation === 'Office' && isCheckedIn && todayMeta?.reCheckInAllowed && (

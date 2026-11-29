@@ -168,6 +168,44 @@ export async function fetchAttendanceFromSupabase(): Promise<AttendanceLog[] | n
   }
 }
 
+/**
+ * Lightweight single-employee attendance lookup for a specific date (used by Boss Approve & locked-screen auto-check)
+ */
+export async function fetchEmployeeDateAttendanceFromSupabase(
+  empId: string,
+  date: string
+): Promise<AttendanceLog[] | null> {
+  try {
+    const { data, error } = await supabase
+      .from('attendance_logs')
+      .select('*')
+      .eq('emp_id', empId)
+      .eq('date', date)
+      .order('check_in_timestamp', { ascending: false })
+      .limit(10);
+    if (error || !data) {
+      lastTableErrors.attendance_logs = error?.message || 'Failed to read employee attendance';
+      return null;
+    }
+    lastTableErrors.attendance_logs = null;
+    return data.map((item: any) => ({
+      id: item.id,
+      empId: item.emp_id,
+      staffName: item.staff_name,
+      date: item.date,
+      dateFormatted: item.date_formatted,
+      checkInTime: item.check_in_time,
+      checkInTimestamp: Number(item.check_in_timestamp) || 0,
+      checkOutTime: item.check_out_time,
+      isCheckedIn: Boolean(item.is_checked_in),
+      totalMinutes: Number(item.total_minutes) || 0
+    }));
+  } catch (err: unknown) {
+    lastTableErrors.attendance_logs = err instanceof Error ? err.message : String(err);
+    return null;
+  }
+}
+
 export interface SupabaseWriteResult {
   ok: boolean;
   error?: string;
@@ -472,47 +510,72 @@ export async function saveAttendanceMetaInSupabase(store: AttendanceMetaStore): 
 }
 
 /**
- * Fetch-merge-upsert a single employee-day attendance metadata entry safely across devices
+ * Fetch-merge-upsert a single employee-day attendance metadata entry safely across devices with 3x retry
  */
 export async function updateDayAttendanceMetaInSupabase(
   empId: string,
   date: string,
   updater: (current: DayAttendanceMeta) => DayAttendanceMeta,
-  fallbackStore?: AttendanceMetaStore
+  fallbackStore?: AttendanceMetaStore,
+  maxAttempts = 3
 ): Promise<AttendanceMetaStore> {
   const key = `${empId}__${date}`;
-  let remote: AttendanceMetaStore | null = null;
-  let readFailed = false;
-  try {
-    const { data, error } = await supabase
-      .from('studio_settings')
-      .select('value')
-      .eq('key', 'attendance_meta_v1')
-      .maybeSingle();
-    if (error) {
-      readFailed = true;
-    } else if (data?.value) {
-      const parsed = JSON.parse(data.value);
-      if (parsed && typeof parsed === 'object' && parsed.byKey && typeof parsed.byKey === 'object') {
-        remote = { byKey: parsed.byKey };
+  let lastError: string | null = null;
+  let finalNext: AttendanceMetaStore | null = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let remote: AttendanceMetaStore | null = null;
+    let readErrorMsg: string | null = null;
+
+    try {
+      const { data, error } = await supabase
+        .from('studio_settings')
+        .select('value')
+        .eq('key', 'attendance_meta_v1')
+        .maybeSingle();
+      if (error) {
+        readErrorMsg = error.message || error.code || 'Read failed';
+      } else if (data?.value) {
+        const parsed = JSON.parse(data.value);
+        if (parsed && typeof parsed === 'object' && parsed.byKey && typeof parsed.byKey === 'object') {
+          remote = { byKey: parsed.byKey };
+        }
       }
+    } catch (err: unknown) {
+      readErrorMsg = err instanceof Error ? err.message : String(err);
     }
-  } catch {
-    readFailed = true;
-  }
-  const base: AttendanceMetaStore = remote || fallbackStore || { byKey: {} };
-  const existing: DayAttendanceMeta = base.byKey[key] || { sessions: [] };
-  const updatedDay = updater(existing);
-  const next: AttendanceMetaStore = {
-    byKey: {
-      ...base.byKey,
-      [key]: updatedDay
+
+    const base: AttendanceMetaStore = remote || fallbackStore || { byKey: {} };
+    const existing: DayAttendanceMeta = base.byKey[key] || { sessions: [] };
+    const updatedDay = updater(existing);
+    const next: AttendanceMetaStore = {
+      byKey: {
+        ...base.byKey,
+        [key]: updatedDay
+      }
+    };
+    finalNext = next;
+
+    if (!readErrorMsg) {
+      const saved = await saveAttendanceMetaInSupabase(next);
+      if (saved) {
+        lastTableErrors.studio_settings = null;
+        return next;
+      }
+      lastError = 'Failed to save attendance_meta_v1';
+    } else {
+      lastError = readErrorMsg;
     }
-  };
-  if (!readFailed) {
-    await saveAttendanceMetaInSupabase(next);
+
+    if (attempt < maxAttempts) {
+      await new Promise((resolve) => setTimeout(resolve, 800 * attempt));
+    }
   }
-  return next;
+
+  if (lastError) {
+    lastTableErrors.studio_settings = lastError;
+  }
+  return finalNext || fallbackStore || { byKey: {} };
 }
 
 const STUDIO_CHAT_SETTINGS_KEY = 'studio_chat_messages_v1';

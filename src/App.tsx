@@ -31,9 +31,11 @@ import {
   deleteDeliverableFromSupabase,
   deleteUserFromSupabase,
   fetchAttendanceFromSupabase,
+  fetchAttendanceMetaFromSupabase,
   fetchBundledStudioSettingsFromSupabase,
   fetchChatMessagesFromSupabase,
   fetchDeliverablesFromSupabase,
+  fetchEmployeeDateAttendanceFromSupabase,
   fetchStudioLogoFromSupabase,
   fetchUsersFromSupabase,
   getLastSupabaseSyncError,
@@ -256,8 +258,18 @@ export default function App() {
   const hasSyncedLogoRef = useRef(false);
   const retryTimerRef = useRef<number | null>(null);
   const pendingAttendanceRef = useRef<Map<string, { log: AttendanceLog; savedAt: number; synced: boolean }>>(new Map());
+  const pendingDayMetaRef = useRef<Map<string, { meta: DayAttendanceMeta; savedAt: number }>>(new Map());
   const pendingChatMessagesRef = useRef<Map<string, ChatMessage>>(new Map());
   const chatMessagesRef = useRef<ChatMessage[]>(chatMessages);
+
+  const isRemoteLogNewerThanLocal = (remote: AttendanceLog, local: AttendanceLog): boolean => {
+    const remoteTs = Number(remote.checkInTimestamp) || 0;
+    const localTs = Number(local.checkInTimestamp) || 0;
+    if (remoteTs > localTs) return true;
+    // Boss Approve resuming the same shift row (isCheckedIn flipped false -> true)
+    if (remote.isCheckedIn && !local.isCheckedIn && remoteTs >= localTs) return true;
+    return false;
+  };
 
   useEffect(() => {
     chatMessagesRef.current = chatMessages;
@@ -306,9 +318,25 @@ export default function App() {
     }
   ) => {
     const nowMs = Date.now();
+    const targetEmp = (log.empId || '').trim().toLowerCase();
+    // Clear any older pending entries for the same employee + date before storing this latest state
+    for (const [pendingId, entry] of Array.from(pendingAttendanceRef.current.entries())) {
+      if (
+        pendingId !== log.id &&
+        (entry.log.empId || '').trim().toLowerCase() === targetEmp &&
+        entry.log.date === log.date
+      ) {
+        pendingAttendanceRef.current.delete(pendingId);
+      }
+    }
     pendingAttendanceRef.current.set(log.id, { log, savedAt: nowMs, synced: false });
 
-    // 1. Instant real-time broadcast over existing WebSocket (0 Postgres connections — Boss sees Active in <0.3s)
+    if (options?.dayMeta) {
+      const metaKey = getAttendanceMetaKey(options.dayMeta.empId, options.dayMeta.date);
+      pendingDayMetaRef.current.set(metaKey, { meta: options.dayMeta.meta, savedAt: nowMs });
+    }
+
+    // 1. Instant real-time broadcast over existing WebSocket (0 Postgres connections — Boss/Staff see updates in <0.3s)
     const broadcastPayload: StudioAttendanceBroadcastPayload = {
       log,
       workLocation: options?.workLocation
@@ -328,17 +356,21 @@ export default function App() {
         : undefined
     };
 
-    if (chatChannelRef.current) {
-      chatChannelRef.current
-        .send({
-          type: 'broadcast',
-          event: 'studio:attendance',
-          payload: broadcastPayload
-        })
-        .catch(() => {
-          // ignore broadcast failure — DB save below is source of truth
-        });
-    }
+    const sendBroadcast = () => {
+      if (chatChannelRef.current) {
+        chatChannelRef.current
+          .send({
+            type: 'broadcast',
+            event: 'studio:attendance',
+            payload: broadcastPayload
+          })
+          .catch(() => {
+            // ignore broadcast failure — DB save below is source of truth
+          });
+      }
+    };
+
+    sendBroadcast();
 
     // 2. Save critical attendance_logs row FIRST (with 3x retry) before touching settings rows
     const writeRes = await upsertAttendanceInSupabase(log, 3);
@@ -371,7 +403,8 @@ export default function App() {
           options.dayMeta.empId,
           options.dayMeta.date,
           () => options.dayMeta!.meta,
-          options.dayMeta.fallbackStore
+          options.dayMeta.fallbackStore,
+          3
         );
         setAttendanceMeta(mergedMeta);
       } catch {
@@ -393,6 +426,28 @@ export default function App() {
         // offline fallback
       }
     }
+
+    // 4. Send post-commit confirmation broadcast so any device that had an in-flight read locks onto the committed state
+    if (writeRes.ok) {
+      sendBroadcast();
+    }
+  };
+
+  const mergeRemoteAttendanceMeta = (remoteMeta: AttendanceMetaStore): AttendanceMetaStore => {
+    const nowMs = Date.now();
+    const mergedByKey: Record<string, DayAttendanceMeta> = { ...remoteMeta.byKey };
+    for (const [key, entry] of Array.from(pendingDayMetaRef.current.entries())) {
+      const remoteEntry = mergedByKey[key];
+      const remoteIsNewerApproval = Boolean(
+        remoteEntry?.reCheckInAllowed && !entry.meta.reCheckInAllowed
+      );
+      if (!remoteIsNewerApproval && nowMs - entry.savedAt < 15000) {
+        mergedByKey[key] = entry.meta;
+      } else {
+        pendingDayMetaRef.current.delete(key);
+      }
+    }
+    return { byKey: mergedByKey };
   };
 
   const applyBundledSettings = (bundled: Awaited<ReturnType<typeof fetchBundledStudioSettingsFromSupabase>>) => {
@@ -406,8 +461,9 @@ export default function App() {
       safeSetStorage(STORAGE_KEYS.WORK_LOCATIONS, JSON.stringify(bundled.workLocations));
     }
     if (bundled.attendanceMeta) {
-      setAttendanceMeta(bundled.attendanceMeta);
-      safeSetStorage(STORAGE_KEYS.ATTENDANCE_META, JSON.stringify(bundled.attendanceMeta));
+      const mergedMeta = mergeRemoteAttendanceMeta(bundled.attendanceMeta);
+      setAttendanceMeta(mergedMeta);
+      safeSetStorage(STORAGE_KEYS.ATTENDANCE_META, JSON.stringify(mergedMeta));
     }
     if (bundled.chatMessages) {
       setChatMessages((prev) => mergeChatMessages(prev, bundled.chatMessages!));
@@ -425,16 +481,6 @@ export default function App() {
       let anySuccess = false;
       const shouldFetchUsers = fullSync || !hasSyncedUsersRef.current;
 
-      // Retry any previously unsynced local Check-In / Check-Out before reading remote rows
-      for (const [id, entry] of Array.from(pendingAttendanceRef.current.entries())) {
-        if (!entry.synced) {
-          const res = await upsertAttendanceInSupabase(entry.log, 2);
-          if (res.ok) {
-            pendingAttendanceRef.current.set(id, { ...entry, synced: true, savedAt: Date.now() });
-          }
-        }
-      }
-
       // Retry any unsynced Studio Chat messages before reading remote rows
       if (pendingChatMessagesRef.current.size > 0) {
         await flushPendingChatMessages();
@@ -449,23 +495,55 @@ export default function App() {
         }
       }
 
+      // Read remote attendance FIRST so a newer remote update (such as Boss Approve) is NEVER overwritten by an older local Check-Out
       const dbLogs = await fetchAttendanceFromSupabase();
       if (dbLogs !== null) {
         const nowMs = Date.now();
-        // Protect fresh/unsynced local Check-In/Check-Out rows from being reverted by an in-flight stale read
         const mergedById = new Map<string, AttendanceLog>();
         dbLogs.forEach((l) => mergedById.set(l.id, l));
+
         for (const [id, entry] of Array.from(pendingAttendanceRef.current.entries())) {
-          if (!entry.synced || nowMs - entry.savedAt < 20000) {
+          const entryEmp = (entry.log.empId || '').trim().toLowerCase();
+          const matchingRemoteRows = dbLogs.filter(
+            (r) =>
+              r.id === id ||
+              ((r.empId || '').trim().toLowerCase() === entryEmp && r.date === entry.log.date)
+          );
+          const remoteNewer = matchingRemoteRows.some((r) => isRemoteLogNewerThanLocal(r, entry.log));
+
+          if (remoteNewer) {
+            // Remote state (e.g. Boss Approve or newer check-in) supersedes local pending state
+            pendingAttendanceRef.current.delete(id);
+            continue;
+          }
+
+          if (!entry.synced) {
+            const res = await upsertAttendanceInSupabase(entry.log, 2);
+            if (res.ok) {
+              pendingAttendanceRef.current.set(id, { ...entry, synced: true, savedAt: Date.now() });
+            }
+            mergedById.set(id, entry.log);
+          } else if (nowMs - entry.savedAt < 20000) {
             mergedById.set(id, entry.log);
           } else {
             pendingAttendanceRef.current.delete(id);
           }
         }
+
         if (mergedById.size > 0) {
           setAttendanceLogs(Array.from(mergedById.values()));
         }
         anySuccess = true;
+      } else {
+        // Offline / read failed: still retry unsynced local writes if any
+        for (const [id, entry] of Array.from(pendingAttendanceRef.current.entries())) {
+          if (!entry.synced) {
+            const res = await upsertAttendanceInSupabase(entry.log, 2);
+            if (res.ok) {
+              pendingAttendanceRef.current.set(id, { ...entry, synced: true, savedAt: Date.now() });
+            }
+          }
+        }
       }
 
       const dbDeliv = await fetchDeliverablesFromSupabase();
@@ -531,14 +609,9 @@ export default function App() {
     }
   };
 
-  const refreshSupabaseStatus = async () => {
-    await runCloudSync(true);
-  };
-
   const handleForceSync = async () => {
     // Pull fresh cloud data without wiping existing local cache first
     await runCloudSync(true);
-    playChime();
   };
 
   useEffect(() => {
@@ -662,7 +735,6 @@ export default function App() {
           return mergeChatMessages(prev, [incomingMsg]);
         });
         if (incomingMsg.senderId !== currentUser.id) {
-          playChime();
           if (isChatModalOpenRef.current) {
             setChatLastReadByUser((prev) => ({
               ...prev,
@@ -679,17 +751,41 @@ export default function App() {
       },
       (attendanceEvent) => {
         const incomingLog = attendanceEvent.log;
+        const incomingEmp = (incomingLog.empId || '').trim().toLowerCase();
+        const nowMs = Date.now();
+
+        // Clear any older pending local entries for this same employee + date (e.g. old Check-Out superseded by Boss Approve)
+        for (const [pendingId, entry] of Array.from(pendingAttendanceRef.current.entries())) {
+          if (
+            (entry.log.empId || '').trim().toLowerCase() === incomingEmp &&
+            entry.log.date === incomingLog.date
+          ) {
+            pendingAttendanceRef.current.delete(pendingId);
+          }
+        }
         pendingAttendanceRef.current.set(incomingLog.id, {
           log: incomingLog,
-          savedAt: Date.now(),
+          savedAt: nowMs,
           synced: true
         });
         setAttendanceLogs((prev) => {
           const exists = prev.some((l) => l.id === incomingLog.id);
-          if (exists) {
-            return prev.map((l) => (l.id === incomingLog.id ? incomingLog : l));
+          const updated = exists
+            ? prev.map((l) => (l.id === incomingLog.id ? incomingLog : l))
+            : [incomingLog, ...prev];
+          // If incoming event puts the employee Active for this date, remove any stale duplicate Checked-Out row for same emp+date
+          if (incomingLog.isCheckedIn) {
+            return updated.filter(
+              (l) =>
+                l.id === incomingLog.id ||
+                !(
+                  (l.empId || '').trim().toLowerCase() === incomingEmp &&
+                  l.date === incomingLog.date &&
+                  !l.isCheckedIn
+                )
+            );
           }
-          return [incomingLog, ...prev];
+          return updated;
         });
         if (attendanceEvent.workLocation) {
           const wl = attendanceEvent.workLocation;
@@ -707,15 +803,13 @@ export default function App() {
         if (attendanceEvent.dayMeta) {
           const dm = attendanceEvent.dayMeta;
           const key = getAttendanceMetaKey(dm.empId, dm.date);
+          pendingDayMetaRef.current.set(key, { meta: dm.meta, savedAt: nowMs });
           setAttendanceMeta((prev) => ({
             byKey: {
               ...prev.byKey,
               [key]: dm.meta
             }
           }));
-        }
-        if (currentUser.isBoss && incomingLog.isCheckedIn && incomingLog.empId !== currentUser.id) {
-          playChime();
         }
       }
     );
@@ -754,8 +848,9 @@ export default function App() {
 
           const isOwnActiveShift = Boolean(currentUser && !currentUser.isBoss && currentUser.id === log.empId);
           const priorMins = log.totalMinutes || 0;
+          const isBossApprovedResume = Boolean(dayMeta?.reCheckInAllowed);
           const alreadyHitSystemLogout =
-            Boolean(dayMeta?.systemLogout) || priorMins >= OFFICE_MAX_SHIFT_MINUTES;
+            isBossApprovedResume || Boolean(dayMeta?.systemLogout) || priorMins >= OFFICE_MAX_SHIFT_MINUTES;
           const allowedSessionMinutes = alreadyHitSystemLogout
             ? OFFICE_MAX_SHIFT_MINUTES
             : Math.max(1, OFFICE_MAX_SHIFT_MINUTES - priorMins);
@@ -914,16 +1009,24 @@ export default function App() {
 
   // Boss handler: grant permission & immediately resume Office employee into Checked-In state
   // (Employee does NOT need to click Check-In again; total daily time keeps accumulating until final Check-Out)
-  const handleToggleReCheckInPermission = (empId: string, allow: boolean) => {
+  const handleToggleReCheckInPermission = async (empId: string, allow: boolean) => {
     const today = getTodayDateString();
+    const targetEmp = (empId || '').trim().toLowerCase();
     const key = getAttendanceMetaKey(empId, today);
     const now = new Date();
     const nowTs = now.getTime();
     const timeStr = formatTime12h(now);
 
     const activeOrToday = findActiveOrTodayLog(attendanceLogs, empId, today);
-    const existingLog = attendanceLogs.find((a) => a.empId === empId && a.date === today);
-    const staffUser = users.find((u) => u.id === empId);
+    const localTodayLogs = attendanceLogs.filter(
+      (a) => (a.empId || '').trim().toLowerCase() === targetEmp && a.date === today
+    );
+    let existingLog: AttendanceLog | undefined =
+      localTodayLogs.find((a) => a.isCheckedIn) ||
+      localTodayLogs[0] ||
+      (activeOrToday?.date === today ? activeOrToday : undefined);
+
+    const staffUser = users.find((u) => (u.id || '').trim().toLowerCase() === targetEmp);
     const existingMeta = attendanceMeta.byKey[key] || { sessions: [] };
 
     if (!allow) {
@@ -941,6 +1044,7 @@ export default function App() {
           [targetKey]: updatedDay
         }
       };
+      pendingDayMetaRef.current.set(targetKey, { meta: updatedDay, savedAt: nowTs });
       setAttendanceMeta(nextStore);
       updateDayAttendanceMetaInSupabase(
         empId,
@@ -950,7 +1054,8 @@ export default function App() {
           reCheckInAllowed: false,
           reCheckInGrantedAt: undefined
         }),
-        nextStore
+        nextStore,
+        3
       )
         .then((merged) => setAttendanceMeta(merged))
         .catch(() => {
@@ -959,9 +1064,18 @@ export default function App() {
       return;
     }
 
-    // If employee is already checked in, just ensure permission marker is set
-    if (activeOrToday?.isCheckedIn || existingLog?.isCheckedIn) {
-      return;
+    // Check Supabase for any existing rows for (empId, today) so Boss ALWAYS updates the exact row ID the employee created (never leaves a stale Checked-Out duplicate)
+    let remoteTodayLogs: AttendanceLog[] = [];
+    try {
+      const fetched = await fetchEmployeeDateAttendanceFromSupabase(empId, today);
+      if (fetched && fetched.length > 0) {
+        remoteTodayLogs = fetched;
+        if (!existingLog) {
+          existingLog = fetched[0];
+        }
+      }
+    } catch {
+      // proceed with local state if transient read fails
     }
 
     const todayLoc: WorkLocation = getPersistentWorkLocation(workLocations, empId, today) || 'Office';
@@ -987,18 +1101,25 @@ export default function App() {
         ? existingSessions.reduce((sum, s) => sum + (s.checkOutTime ? (s.minutes || 0) : 0), 0)
         : (existingLog ? (existingLog.totalMinutes || 0) : 0);
 
-    const resumedSession: WorkSession = {
-      id: `sess-${nowTs}`,
-      checkInTime: timeStr,
-      checkInTimestamp: nowTs,
-      checkOutTime: null,
-      minutes: 0,
-      location: todayLoc
-    };
+    const hasOpenSession = existingSessions.some((s) => !s.checkOutTime);
+    const updatedSessions: WorkSession[] = hasOpenSession
+      ? existingSessions
+      : [
+          ...existingSessions,
+          {
+            id: `sess-${nowTs}`,
+            checkInTime: timeStr,
+            checkInTimestamp: nowTs,
+            checkOutTime: null,
+            minutes: 0,
+            location: todayLoc
+          }
+        ];
 
     const nextDayMeta: DayAttendanceMeta = {
       ...existingMeta,
-      sessions: [...existingSessions, resumedSession],
+      sessions: updatedSessions,
+      systemLogout: false,
       reCheckInAllowed: true,
       reCheckInGrantedAt: timeStr
     };
@@ -1009,40 +1130,48 @@ export default function App() {
         [key]: nextDayMeta
       }
     };
+    pendingDayMetaRef.current.set(key, { meta: nextDayMeta, savedAt: nowTs });
     setAttendanceMeta(nextMetaStore);
 
-    let resumedLog: AttendanceLog;
-    if (!existingLog) {
-      resumedLog = {
-        id: `att-${nowTs}`,
-        empId,
-        staffName: staffUser ? staffUser.name : empId,
-        date: today,
-        dateFormatted: formatDateEnglish(now),
-        checkInTime: timeStr,
-        checkInTimestamp: nowTs,
-        checkOutTime: null,
-        isCheckedIn: true,
-        totalMinutes: priorCompletedMins
-      };
-      setAttendanceLogs((prev) => [resumedLog, ...prev]);
-    } else {
-      resumedLog = {
-        ...existingLog,
-        isCheckedIn: true,
-        checkInTime: timeStr,
-        checkInTimestamp: nowTs,
-        checkOutTime: null,
-        dateFormatted: formatDateEnglish(now),
-        totalMinutes: priorCompletedMins
-      };
-      setAttendanceLogs((prev) =>
-        prev.map((a) => (a.empId === empId && a.date === today ? resumedLog : a))
+    const primaryExisting = existingLog;
+    const resumedLog: AttendanceLog = primaryExisting
+      ? {
+          ...primaryExisting,
+          empId,
+          staffName: staffUser ? staffUser.name : (primaryExisting.staffName || empId),
+          isCheckedIn: true,
+          checkInTime: timeStr,
+          checkInTimestamp: nowTs,
+          checkOutTime: null,
+          date: today,
+          dateFormatted: formatDateEnglish(now),
+          totalMinutes: priorCompletedMins
+        }
+      : {
+          id: `att-${nowTs}`,
+          empId,
+          staffName: staffUser ? staffUser.name : empId,
+          date: today,
+          dateFormatted: formatDateEnglish(now),
+          checkInTime: timeStr,
+          checkInTimestamp: nowTs,
+          checkOutTime: null,
+          isCheckedIn: true,
+          totalMinutes: priorCompletedMins
+        };
+
+    // Replace all local rows for (empId, today) with the single active resumedLog
+    setAttendanceLogs((prev) => {
+      const others = prev.filter(
+        (a) => !((a.empId || '').trim().toLowerCase() === targetEmp && a.date === today)
       );
-    }
+      return [resumedLog, ...others];
+    });
 
     playChime();
-    persistAndBroadcastAttendance(resumedLog, {
+
+    // Persist & broadcast primary resumedLog + dayMeta (with 3x retry + post-commit confirmation broadcast)
+    await persistAndBroadcastAttendance(resumedLog, {
       dayMeta: {
         empId,
         date: today,
@@ -1050,6 +1179,17 @@ export default function App() {
         fallbackStore: nextMetaStore
       }
     });
+
+    // If any duplicate rows existed for (empId, today) in Supabase, also mark them active so no client reads a stale Checked-Out row
+    const duplicateRemoteIds = new Set<string>();
+    [...localTodayLogs, ...remoteTodayLogs].forEach((r) => {
+      if (r.id !== resumedLog.id) duplicateRemoteIds.add(r.id);
+    });
+    for (const dupId of Array.from(duplicateRemoteIds)) {
+      await upsertAttendanceInSupabase({ ...resumedLog, id: dupId }, 2).catch(() => {
+        // ignore duplicate sync error
+      });
+    }
 
     fetch('/api/attendance/check-in', {
       method: 'POST',
@@ -1862,6 +2002,77 @@ export default function App() {
     ? getDayAttendanceMeta(attendanceMeta, currentUser.id, effectiveUserDate)
     : null;
 
+  const isWaitingForBossApproval = Boolean(
+    currentUser &&
+    !currentUser.isBoss &&
+    !currentUserTodayLog?.isCheckedIn &&
+    (currentUserTodayWorkLocation || 'Office') === 'Office' &&
+    (currentUserTodayLog?.checkOutTime ||
+      (currentUserTodayLog?.totalMinutes ?? 0) > 0 ||
+      (currentUserTodayMeta?.sessions?.length ?? 0) > 0 ||
+      currentUserTodayMeta?.systemLogout) &&
+    !currentUserTodayMeta?.reCheckInAllowed
+  );
+
+  // Fast single-employee check for Boss Approval (used both by the "Check Approval" button and 5s auto-poll while locked)
+  const handleCheckBossApproval = async (manualTrigger = false) => {
+    if (!currentUser || currentUser.isBoss) return;
+    const empId = currentUser.id;
+    const targetDate = getTodayDateString();
+    const targetEmp = empId.trim().toLowerCase();
+
+    try {
+      const remoteRows = await fetchEmployeeDateAttendanceFromSupabase(empId, targetDate);
+      if (remoteRows && remoteRows.length > 0) {
+        const activeRow = remoteRows.find((r) => r.isCheckedIn) || remoteRows[0];
+        if (activeRow.isCheckedIn) {
+          // Clear any stale local Check-Out pending entry for this employee + date
+          for (const [pendingId, entry] of Array.from(pendingAttendanceRef.current.entries())) {
+            if (
+              (entry.log.empId || '').trim().toLowerCase() === targetEmp &&
+              entry.log.date === targetDate
+            ) {
+              pendingAttendanceRef.current.delete(pendingId);
+            }
+          }
+          pendingAttendanceRef.current.set(activeRow.id, {
+            log: activeRow,
+            savedAt: Date.now(),
+            synced: true
+          });
+        }
+        setAttendanceLogs((prev) => {
+          const others = prev.filter(
+            (a) => !((a.empId || '').trim().toLowerCase() === targetEmp && a.date === targetDate)
+          );
+          return [activeRow, ...others];
+        });
+      }
+
+      const remoteMeta = await fetchAttendanceMetaFromSupabase();
+      if (remoteMeta) {
+        const mergedMeta = mergeRemoteAttendanceMeta(remoteMeta);
+        setAttendanceMeta(mergedMeta);
+        safeSetStorage(STORAGE_KEYS.ATTENDANCE_META, JSON.stringify(mergedMeta));
+      }
+    } catch {
+      if (manualTrigger) {
+        await runCloudSync(false);
+      }
+    }
+  };
+
+  // Auto-check every 5 seconds while an Office employee is waiting on the "Boss Permission Needed" screen
+  useEffect(() => {
+    if (!isWaitingForBossApproval || !currentUser?.id) return;
+    const pollId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        handleCheckBossApproval(false);
+      }
+    }, 5000);
+    return () => window.clearInterval(pollId);
+  }, [isWaitingForBossApproval, currentUser?.id]);
+
   const currentUser5DayLogs = currentUser
     ? attendanceLogs
         .filter((a) => a.empId === currentUser.id)
@@ -1905,24 +2116,6 @@ export default function App() {
             onSaveAnnouncement={handleSaveAnnouncement}
           />
 
-          {!supabaseStatus.connected && (
-            <div className="w-full max-w-7xl mx-auto mb-4 px-4 py-3 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 flex items-center justify-between gap-3 flex-wrap text-xs shadow-xs">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <i className="fa-solid fa-database text-amber-600 flex-shrink-0"></i>
-                <span className="font-semibold">
-                  Cloud Sync Busy ({supabaseStatus.message || 'Database temporarily busy'}). Click Retry Sync in a few seconds.
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => refreshSupabaseStatus()}
-                className="px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px] flex items-center gap-1.5 flex-shrink-0 cursor-pointer transition-colors"
-              >
-                <i className="fa-solid fa-rotate text-[10px]"></i> Retry Sync
-              </button>
-            </div>
-          )}
-
           <main className="w-full max-w-7xl mx-auto flex flex-col gap-6">
             {currentViewMode === 'staff' ? (
               <StaffView
@@ -1936,6 +2129,7 @@ export default function App() {
                 deliverables={deliverables}
                 onCheckIn={handleCheckIn}
                 onCheckOut={handleCheckOut}
+                onCheckBossApproval={() => handleCheckBossApproval(true)}
                 onSubmitDeliverable={handleSubmitDeliverable}
                 onAdjustProgress={handleAdjustProgress}
                 onToggleCompleted={handleToggleCompleted}
@@ -2031,7 +2225,7 @@ export default function App() {
           attendanceLogs={attendanceLogs}
           messages={chatMessages}
           onlineUsers={onlineChatUsers}
-          connectionError={!supabaseStatus.connected ? (supabaseStatus.message || 'Cannot reach cloud database') : null}
+          connectionError={null}
           onRefresh={handleRefreshChat}
           onSendMessage={handleSendChatMessage}
           onClose={() => {

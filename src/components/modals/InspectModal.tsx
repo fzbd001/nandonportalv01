@@ -35,14 +35,6 @@ export const InspectModal: React.FC<InspectModalProps> = ({
     getWorkLocationForDate(workLocations, user.id, effectiveDate, false) ||
     (todayLog ? (todayMeta?.sessions?.[0]?.location || getWorkLocationForDate(workLocations, user.id, effectiveDate, true)) : null);
   const isTodaySystemLogout = Boolean(todayMeta?.systemLogout && !todayLog?.isCheckedIn);
-  const hasCheckedOutToday = Boolean(
-    todayLog &&
-    !todayLog.isCheckedIn &&
-    (todayLog.checkOutTime || todayLog.totalMinutes > 0 || (todayMeta?.sessions?.length ?? 0) > 0 || todayMeta?.systemLogout)
-  );
-  const canGrantReCheckIn = Boolean(
-    onToggleReCheckInPermission && !todayLog?.isCheckedIn
-  );
   const isReCheckInAllowed = Boolean(todayMeta?.reCheckInAllowed);
 
   const staffTasks = deliverables.filter(d => d.empId === user.id);
@@ -94,21 +86,6 @@ export const InspectModal: React.FC<InspectModalProps> = ({
               <p className="text-xs font-medium text-slate-500">
                 {user.role} • ID: {user.id}
               </p>
-              {canGrantReCheckIn && onToggleReCheckInPermission && (
-                <button
-                  type="button"
-                  onClick={() => onToggleReCheckInPermission(user.id, true)}
-                  title="Immediately grant Boss permission and restore employee to Checked In status"
-                  className="px-3 py-1 rounded-full text-[10px] font-bold border transition-all cursor-pointer flex items-center gap-1 bg-amber-50 text-amber-800 border-amber-300 hover:bg-emerald-600 hover:text-white hover:border-transparent"
-                >
-                  <i className="fa-solid fa-unlock-keyhole text-[9px]"></i>
-                  <span>
-                    {hasCheckedOutToday
-                      ? 'Give Boss Permission (Resume Check-In)'
-                      : 'Give Boss Permission (Check In)'}
-                  </span>
-                </button>
-              )}
             </div>
           </div>
           {/* Round White Close Button */}
