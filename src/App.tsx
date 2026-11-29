@@ -1082,9 +1082,9 @@ export default function App() {
         dayMeta?.systemLogout)
     );
 
-    // Office rule: employees cannot self re-check-in after checking out;
-    // Boss clicking "Resume Check-In" directly restores them to Checked-In status.
-    if (!currentUser.isBoss && todayLoc === 'Office' && hasCheckedOutBeforeToday) {
+    // Office rule: employees cannot self re-check-in after checking out unless Boss granted permission;
+    // Boss clicking "Give Permission" directly restores them to Checked-In status.
+    if (!currentUser.isBoss && todayLoc === 'Office' && hasCheckedOutBeforeToday && !dayMeta?.reCheckInAllowed) {
       return;
     }
 

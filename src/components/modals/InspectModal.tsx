@@ -41,7 +41,7 @@ export const InspectModal: React.FC<InspectModalProps> = ({
     (todayLog.checkOutTime || todayLog.totalMinutes > 0 || (todayMeta?.sessions?.length ?? 0) > 0 || todayMeta?.systemLogout)
   );
   const canGrantReCheckIn = Boolean(
-    onToggleReCheckInPermission && (todayLoc || 'Office') === 'Office' && hasCheckedOutToday && !todayLog?.isCheckedIn
+    onToggleReCheckInPermission && !todayLog?.isCheckedIn
   );
   const isReCheckInAllowed = Boolean(todayMeta?.reCheckInAllowed);
 
@@ -98,11 +98,15 @@ export const InspectModal: React.FC<InspectModalProps> = ({
                 <button
                   type="button"
                   onClick={() => onToggleReCheckInPermission(user.id, true)}
-                  title="Immediately restore employee to Checked In status with accumulated daily shift time"
+                  title="Immediately grant Boss permission and restore employee to Checked In status"
                   className="px-3 py-1 rounded-full text-[10px] font-bold border transition-all cursor-pointer flex items-center gap-1 bg-amber-50 text-amber-800 border-amber-300 hover:bg-emerald-600 hover:text-white hover:border-transparent"
                 >
                   <i className="fa-solid fa-unlock-keyhole text-[9px]"></i>
-                  <span>Boss Permission: Resume Check-In</span>
+                  <span>
+                    {hasCheckedOutToday
+                      ? 'Give Boss Permission (Resume Check-In)'
+                      : 'Give Boss Permission (Check In)'}
+                  </span>
                 </button>
               )}
             </div>

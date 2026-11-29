@@ -65,16 +65,34 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
   let activeDutyCount = 0;
   let officeSignInCount = 0;
   let homeSignInCount = 0;
+  const staffNeedingPermission: { user: User; statusLabel: string }[] = [];
+
   staffList.forEach(s => {
     const log = findActiveOrTodayLog(attendanceLogs, s.id, today);
     const effectiveDate = log?.date || today;
     const meta = getDayAttendanceMeta(attendanceMeta, s.id, effectiveDate);
-    if (log && log.isCheckedIn) activeDutyCount++;
+    const isPresent = Boolean(log && log.isCheckedIn);
+    if (isPresent) activeDutyCount++;
     const loc =
       getWorkLocationForDate(workLocations, s.id, effectiveDate, false) ||
       (log ? (meta?.sessions?.[0]?.location || getWorkLocationForDate(workLocations, s.id, effectiveDate, true)) : null);
     if (loc === 'Office') officeSignInCount++;
     if (loc === 'Home') homeSignInCount++;
+
+    const checkedOut = Boolean(
+      log &&
+      !isPresent &&
+      (log.checkOutTime ||
+        log.totalMinutes > 0 ||
+        (meta?.sessions?.length ?? 0) > 0 ||
+        meta?.systemLogout)
+    );
+    if (checkedOut && !isPresent) {
+      staffNeedingPermission.push({
+        user: s,
+        statusLabel: meta?.systemLogout ? 'System Logout' : 'Checked Out'
+      });
+    }
   });
 
   const todayTasks = deliverables.filter(d => d.date === today);
@@ -177,6 +195,33 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
             </div>
           </div>
         </div>
+
+        {/* Quick Boss Permission Bar for Checked-Out / System-Logged-Out Employees */}
+        {staffNeedingPermission.length > 0 && (
+          <div className="rounded-2xl bg-amber-50/90 border border-amber-200 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 text-xs font-bold text-amber-900">
+              <span className="w-7 h-7 rounded-xl bg-amber-100 border border-amber-300 text-amber-700 flex items-center justify-center flex-shrink-0">
+                <i className="fa-solid fa-unlock-keyhole text-xs"></i>
+              </span>
+              <span>Boss Re-Check-In Permission ({staffNeedingPermission.length}):</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {staffNeedingPermission.map(({ user, statusLabel }) => (
+                <button
+                  key={user.id}
+                  type="button"
+                  onClick={() => onToggleReCheckInPermission(user.id, true)}
+                  title={`Grant Boss permission to resume ${user.name}'s active shift`}
+                  className="px-3.5 py-1.5 rounded-full bg-amber-600 hover:bg-emerald-600 text-white text-[11px] font-bold shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer"
+                >
+                  <i className="fa-solid fa-key text-[10px]"></i>
+                  <span>Give Permission: {user.name}</span>
+                  <span className="text-[10px] opacity-85">({statusLabel})</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Weekly 7-Day Attendance Heatmap & Trend Chart */}
@@ -258,9 +303,7 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
                       dayMeta?.systemLogout)
                   );
                   const isSystemLogout = Boolean(dayMeta?.systemLogout && !isPresent);
-                  const needsBossUnlock = Boolean(
-                    (todayLoc || 'Office') === 'Office' && hasCheckedOutToday && !isPresent
-                  );
+                  const needsBossUnlock = Boolean(hasCheckedOutToday && !isPresent);
                   const isReCheckInAllowed = Boolean(dayMeta?.reCheckInAllowed);
                   const sessionCount = dayMeta?.sessions?.length || 0;
 
@@ -323,13 +366,33 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
                             </div>
                           )
                         ) : isSystemLogout ? (
-                          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold bg-rose-50 text-rose-700 border border-rose-300">
-                            <i className="fa-solid fa-power-off text-[10px]"></i> System Logout
-                          </span>
+                          <div className="flex flex-col items-center gap-1.5">
+                            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold bg-rose-50 text-rose-700 border border-rose-300">
+                              <i className="fa-solid fa-power-off text-[10px]"></i> System Logout
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => onToggleReCheckInPermission(staff.id, true)}
+                              className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-amber-500 hover:bg-emerald-600 text-white transition-colors cursor-pointer inline-flex items-center gap-1 shadow-xs"
+                            >
+                              <i className="fa-solid fa-unlock-keyhole text-[9px]"></i>
+                              <span>Give Permission</span>
+                            </button>
+                          </div>
                         ) : hasCheckedOutToday ? (
-                          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold bg-slate-100 text-slate-700 border border-slate-200">
-                            <i className="fa-regular fa-circle-check text-[10px]"></i> Checked Out
-                          </span>
+                          <div className="flex flex-col items-center gap-1.5">
+                            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold bg-slate-100 text-slate-700 border border-slate-200">
+                              <i className="fa-regular fa-circle-check text-[10px]"></i> Checked Out
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => onToggleReCheckInPermission(staff.id, true)}
+                              className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-amber-500 hover:bg-emerald-600 text-white transition-colors cursor-pointer inline-flex items-center gap-1 shadow-xs"
+                            >
+                              <i className="fa-solid fa-unlock-keyhole text-[9px]"></i>
+                              <span>Give Permission</span>
+                            </button>
+                          </div>
                         ) : (
                           <span className="inline-flex items-center px-3 py-1 rounded-full text-[11px] font-bold bg-rose-50 text-rose-600 border border-rose-200">
                             Absent
@@ -414,7 +477,7 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
                               className="px-3 py-1.5 rounded-full text-[11px] font-bold border transition-all cursor-pointer flex items-center gap-1 bg-amber-50 text-amber-800 border-amber-300 hover:bg-emerald-600 hover:text-white hover:border-transparent"
                             >
                               <i className="fa-solid fa-unlock-keyhole text-[10px]"></i>
-                              <span>Resume Check-In</span>
+                              <span>Give Permission</span>
                             </button>
                           )}
                           <button

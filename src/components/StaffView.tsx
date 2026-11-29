@@ -68,7 +68,8 @@ export const StaffView: React.FC<StaffViewProps> = ({
   const isOfficeReCheckInBlocked = Boolean(
     !currentUser.isBoss &&
     effectiveLocation === 'Office' &&
-    hasCheckedOutToday
+    hasCheckedOutToday &&
+    !todayMeta?.reCheckInAllowed
   );
   const isCheckInDisabled = isCheckedIn || isOfficeReCheckInBlocked;
   const isDeliverablesLocked = Boolean(!currentUser.isBoss && !isCheckedIn);
