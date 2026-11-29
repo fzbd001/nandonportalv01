@@ -1,10 +1,12 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { parseAnnouncements, serializeAnnouncements } from '../utils/storage.ts';
 
+import { SupabaseWriteResult } from '../utils/supabase.ts';
+
 interface UpdateTickerProps {
   announcement: string;
   isBoss: boolean;
-  onSaveAnnouncement: (newText: string) => Promise<void> | void;
+  onSaveAnnouncement: (newText: string) => Promise<SupabaseWriteResult> | void;
 }
 
 const PIXELS_PER_SECOND = 48; // Constant comfortable reading speed regardless of text length
@@ -16,8 +18,9 @@ export const UpdateTicker: React.FC<UpdateTickerProps> = ({
 }) => {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [draftItems, setDraftItems] = useState<string[]>([]);
-  const [justSaved, setJustSaved] = useState(false);
+  const [saveState, setSaveState] = useState<'idle' | 'syncing' | 'saved' | 'retrying'>('idle');
   const [repeatCount, setRepeatCount] = useState(2);
+  const saveResetTimerRef = useRef<number | null>(null);
 
   const viewportRef = useRef<HTMLDivElement>(null);
   const trackRef = useRef<HTMLDivElement>(null);
@@ -88,16 +91,52 @@ export const UpdateTicker: React.FC<UpdateTickerProps> = ({
     });
   };
 
+  useEffect(() => {
+    return () => {
+      if (saveResetTimerRef.current !== null) {
+        window.clearTimeout(saveResetTimerRef.current);
+      }
+    };
+  }, []);
+
   const handlePublish = (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = draftItems.map((t) => t.replace(/\s+/g, ' ').trim()).filter(Boolean);
     if (cleaned.length === 0) return;
 
-    // Fire instant optimistic save + realtime broadcast (background DB sync never freezes the modal)
-    void onSaveAnnouncement(serializeAnnouncements(cleaned));
+    if (saveResetTimerRef.current !== null) {
+      window.clearTimeout(saveResetTimerRef.current);
+      saveResetTimerRef.current = null;
+    }
+
+    // Close modal immediately (0ms), then confirm cloud sync status cleanly
     setIsModalOpen(false);
-    setJustSaved(true);
-    setTimeout(() => setJustSaved(false), 3000);
+    setSaveState('syncing');
+
+    const maybePromise = onSaveAnnouncement(serializeAnnouncements(cleaned));
+    if (maybePromise && typeof (maybePromise as Promise<SupabaseWriteResult>).then === 'function') {
+      (maybePromise as Promise<SupabaseWriteResult>)
+        .then((res) => {
+          setSaveState(res?.ok ? 'saved' : 'retrying');
+          saveResetTimerRef.current = window.setTimeout(() => {
+            setSaveState('idle');
+            saveResetTimerRef.current = null;
+          }, res?.ok ? 3500 : 6000);
+        })
+        .catch(() => {
+          setSaveState('retrying');
+          saveResetTimerRef.current = window.setTimeout(() => {
+            setSaveState('idle');
+            saveResetTimerRef.current = null;
+          }, 6000);
+        });
+    } else {
+      setSaveState('saved');
+      saveResetTimerRef.current = window.setTimeout(() => {
+        setSaveState('idle');
+        saveResetTimerRef.current = null;
+      }, 3000);
+    }
   };
 
   const copies = Array.from({ length: repeatCount });
@@ -137,7 +176,7 @@ export const UpdateTicker: React.FC<UpdateTickerProps> = ({
 
         {/* Strictly Single-Line Constant-Speed Scrolling Ticker */}
         <div ref={viewportRef} className="nandan-ticker-viewport flex-1 min-w-0 h-full flex items-center">
-          <div ref={trackRef} className="nandan-ticker-track">
+          <div key={announcement} ref={trackRef} className="nandan-ticker-track">
             {copies.map((_, idx) => (
               <React.Fragment key={`a-${idx}`}>
                 {renderAnnouncementGroup(`a-${idx}`, idx === 0)}
@@ -154,9 +193,19 @@ export const UpdateTicker: React.FC<UpdateTickerProps> = ({
         {/* Boss-only Update Button on the Same Line */}
         {isBoss && (
           <div className="flex-shrink-0 flex items-center gap-2">
-            {justSaved && (
+            {saveState === 'syncing' && (
+              <span className="inline-flex items-center gap-1 text-[10px] font-bold text-slate-600 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-lg whitespace-nowrap">
+                <i className="fa-solid fa-spinner fa-spin"></i> Syncing...
+              </span>
+            )}
+            {saveState === 'saved' && (
               <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-lg whitespace-nowrap">
                 <i className="fa-solid fa-circle-check"></i> Published
+              </span>
+            )}
+            {saveState === 'retrying' && (
+              <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-lg whitespace-nowrap">
+                <i className="fa-solid fa-rotate"></i> Retrying...
               </span>
             )}
             <button

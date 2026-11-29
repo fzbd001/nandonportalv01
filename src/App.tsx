@@ -54,6 +54,7 @@ import {
   fetchChatMessagesFromSupabase,
   fetchDeliverablesFromSupabase,
   fetchEmployeeDateAttendanceFromSupabase,
+  fetchStudioAnnouncementFromSupabase,
   fetchStudioLogoFromSupabase,
   fetchUsersFromSupabase,
   getLastSupabaseSyncError,
@@ -64,6 +65,7 @@ import {
   subscribeToStudioChatChannel,
   supabase,
   SupabaseStatus,
+  SupabaseWriteResult,
   updateDayAttendanceMetaInSupabase,
   upsertAttendanceInSupabase,
   upsertDeliverableInSupabase,
@@ -293,7 +295,7 @@ export default function App() {
     Map<string, { empId: string; date: string; loginTime: string; location: WorkLocation; savedAt: number }>
   >(new Map());
   const lastAutoLocSyncRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
-  const pendingAnnouncementRef = useRef<{ text: string; savedAt: number } | null>(null);
+  const pendingAnnouncementRef = useRef<{ text: string; savedAt: number; synced: boolean } | null>(null);
   const pendingChatMessagesRef = useRef<Map<string, ChatMessage>>(new Map());
   const chatMessagesRef = useRef<ChatMessage[]>(chatMessages);
 
@@ -515,17 +517,28 @@ export default function App() {
     return { byKey: mergedByKey };
   };
 
+  const applyRemoteAnnouncement = (remoteText: string | null | undefined) => {
+    if (!remoteText || !remoteText.trim()) return;
+    const pendingAnn = pendingAnnouncementRef.current;
+    // Never overwrite a local Boss edit that has not yet finished syncing to Supabase
+    if (pendingAnn && !pendingAnn.synced) return;
+    if (
+      !pendingAnn ||
+      Date.now() - pendingAnn.savedAt >= 25000 ||
+      remoteText === pendingAnn.text
+    ) {
+      if (pendingAnn && remoteText === pendingAnn.text) {
+        pendingAnnouncementRef.current = null;
+      }
+      setAnnouncement(remoteText);
+      safeSetStorage(STORAGE_KEYS.ANNOUNCEMENT, remoteText);
+    }
+  };
+
   const applyBundledSettings = (bundled: Awaited<ReturnType<typeof fetchBundledStudioSettingsFromSupabase>>) => {
     if (!bundled) return false;
     if (bundled.announcement) {
-      const pendingAnn = pendingAnnouncementRef.current;
-      if (!pendingAnn || Date.now() - pendingAnn.savedAt >= 25000 || bundled.announcement === pendingAnn.text) {
-        if (pendingAnn && bundled.announcement === pendingAnn.text) {
-          pendingAnnouncementRef.current = null;
-        }
-        setAnnouncement(bundled.announcement);
-        safeSetStorage(STORAGE_KEYS.ANNOUNCEMENT, bundled.announcement);
-      }
+      applyRemoteAnnouncement(bundled.announcement);
     }
     if (bundled.workLocations) {
       const mergedLoc = mergeRemoteWorkLocations(bundled.workLocations);
@@ -553,6 +566,28 @@ export default function App() {
       let anySuccess = false;
       const shouldFetchUsers =
         fullSync || !hasSyncedUsersRef.current || Date.now() - lastUsersSyncAtRef.current > 45000;
+
+      // Retry any unsynced Studio Announcement first so Boss updates always persist to Supabase
+      const pendingAnn = pendingAnnouncementRef.current;
+      if (pendingAnn && !pendingAnn.synced) {
+        const annRes = await saveStudioAnnouncementInSupabase(pendingAnn.text, 2);
+        if (annRes.ok && pendingAnnouncementRef.current?.text === pendingAnn.text) {
+          pendingAnnouncementRef.current = {
+            text: pendingAnn.text,
+            savedAt: Date.now(),
+            synced: true
+          };
+          if (chatChannelRef.current) {
+            chatChannelRef.current
+              .send({
+                type: 'broadcast',
+                event: 'studio:announcement',
+                payload: { text: pendingAnn.text }
+              })
+              .catch(() => {});
+          }
+        }
+      }
 
       // Retry any unsynced Studio Chat messages before reading remote rows
       if (pendingChatMessagesRef.current.size > 0) {
@@ -630,6 +665,15 @@ export default function App() {
       const bundled = await fetchBundledStudioSettingsFromSupabase();
       if (applyBundledSettings(bundled)) {
         anySuccess = true;
+      }
+
+      // Dedicated tiny 1-row fallback for studio_announcement if the multi-key bundle missed or timed out
+      if (!bundled || !bundled.announcement) {
+        const directAnn = await fetchStudioAnnouncementFromSupabase(2);
+        if (directAnn) {
+          applyRemoteAnnouncement(directAnn);
+          anySuccess = true;
+        }
       }
 
       // Fetch optional custom studio_logo separately at most once (built-in ./favicon.png already renders immediately)
@@ -723,8 +767,15 @@ export default function App() {
       }
     };
 
+    const onStorageSync = (e: StorageEvent) => {
+      if (e.key === STORAGE_KEYS.ANNOUNCEMENT && typeof e.newValue === 'string' && e.newValue.trim()) {
+        setAnnouncement(e.newValue);
+      }
+    };
+
     window.addEventListener('focus', onFocusSync);
     window.addEventListener('online', onOnlineSync);
+    window.addEventListener('storage', onStorageSync);
     document.addEventListener('visibilitychange', onVisibilitySync);
     return () => {
       clearInterval(interval);
@@ -734,6 +785,7 @@ export default function App() {
       }
       window.removeEventListener('focus', onFocusSync);
       window.removeEventListener('online', onOnlineSync);
+      window.removeEventListener('storage', onStorageSync);
       document.removeEventListener('visibilitychange', onVisibilitySync);
     };
   }, []);
@@ -939,9 +991,19 @@ export default function App() {
               // ignore broadcast error
             });
         }
+        // Pull the latest 1-row ticker immediately whenever the realtime channel connects/reconnects
+        fetchStudioAnnouncementFromSupabase(2)
+          .then((latestAnn) => {
+            if (latestAnn) applyRemoteAnnouncement(latestAnn);
+          })
+          .catch(() => {});
       },
       (incomingAnnouncement) => {
-        pendingAnnouncementRef.current = { text: incomingAnnouncement, savedAt: Date.now() };
+        pendingAnnouncementRef.current = {
+          text: incomingAnnouncement,
+          savedAt: Date.now(),
+          synced: true
+        };
         setAnnouncement(incomingAnnouncement);
         safeSetStorage(STORAGE_KEYS.ANNOUNCEMENT, incomingAnnouncement);
       }
@@ -1861,6 +1923,12 @@ export default function App() {
     setSystemLogoutNotice(null);
     setCurrentUser(user);
     playChime();
+    // Immediately pull the latest Boss ticker on login so staff never see a stale cached ticker
+    fetchStudioAnnouncementFromSupabase(2)
+      .then((latestAnn) => {
+        if (latestAnn) applyRemoteAnnouncement(latestAnn);
+      })
+      .catch(() => {});
     return true;
   };
 
@@ -1941,26 +2009,42 @@ export default function App() {
     void saveStudioLogoInSupabase(null);
   };
 
-  // Studio announcement ticker handler (Boss) — instant 0ms UI + WebSocket broadcast + background DB save
-  const handleSaveAnnouncement = (newText: string) => {
-    pendingAnnouncementRef.current = { text: newText, savedAt: Date.now() };
+  // Studio announcement ticker handler (Boss) — instant 0ms UI + WebSocket broadcast + verified DB save + post-commit broadcast
+  const handleSaveAnnouncement = async (newText: string): Promise<SupabaseWriteResult> => {
+    const startedAt = Date.now();
+    pendingAnnouncementRef.current = { text: newText, savedAt: startedAt, synced: false };
     setAnnouncement(newText);
     safeSetStorage(STORAGE_KEYS.ANNOUNCEMENT, newText);
     playChime();
 
-    if (chatChannelRef.current) {
-      chatChannelRef.current
-        .send({
-          type: 'broadcast',
-          event: 'studio:announcement',
-          payload: { text: newText }
-        })
-        .catch(() => {
-          // ignore broadcast error
-        });
+    const broadcastAnnouncement = () => {
+      if (chatChannelRef.current) {
+        chatChannelRef.current
+          .send({
+            type: 'broadcast',
+            event: 'studio:announcement',
+            payload: { text: newText, updatedAt: Date.now() }
+          })
+          .catch(() => {
+            // ignore broadcast error
+          });
+      }
+    };
+
+    // 1. Immediate optimistic broadcast to all currently online Employees
+    broadcastAnnouncement();
+
+    // 2. Persist & verify in Supabase with retries
+    const writeRes = await saveStudioAnnouncementInSupabase(newText, 4);
+    if (writeRes.ok) {
+      if (pendingAnnouncementRef.current?.text === newText) {
+        pendingAnnouncementRef.current = { text: newText, savedAt: Date.now(), synced: true };
+      }
+      // 3. Post-commit confirmation broadcast so any Employee with an in-flight read locks onto the committed ticker
+      broadcastAnnouncement();
     }
 
-    void saveStudioAnnouncementInSupabase(newText, 3);
+    return writeRes;
   };
 
   // Notifications mark read

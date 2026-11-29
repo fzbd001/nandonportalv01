@@ -406,48 +406,94 @@ export async function fetchStudioLogoFromSupabase(): Promise<string | null> {
 }
 
 /**
- * Save studio announcement ticker text in Supabase with automatic retry
+ * Save studio announcement ticker text in Supabase with explicit conflict handling, verification & retry
  */
 export async function saveStudioAnnouncementInSupabase(
   text: string,
-  maxAttempts = 3
-): Promise<boolean> {
+  maxAttempts = 4
+): Promise<SupabaseWriteResult> {
+  let lastError = 'Unknown database error';
+
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      const { error } = await supabase.from('studio_settings').upsert({
-        key: 'studio_announcement',
-        value: text,
-        updated_at: new Date().toISOString()
-      });
-      if (!error) {
+      const { data, error } = await supabase
+        .from('studio_settings')
+        .upsert(
+          {
+            key: 'studio_announcement',
+            value: text,
+            updated_at: new Date().toISOString()
+          },
+          { onConflict: 'key' }
+        )
+        .select('key, value')
+        .maybeSingle();
+
+      if (!error && (!data || data.value === text)) {
         lastTableErrors.studio_settings = null;
-        return true;
+        return { ok: true };
+      }
+
+      lastError = error?.message || error?.code || 'Announcement write did not verify';
+
+      // Fallback in case table schema lacks updated_at or upsert conflict behaved differently
+      const { error: fallbackErr } = await supabase
+        .from('studio_settings')
+        .upsert({ key: 'studio_announcement', value: text }, { onConflict: 'key' });
+
+      if (!fallbackErr) {
+        lastTableErrors.studio_settings = null;
+        return { ok: true };
+      }
+
+      // Secondary fallback: direct update if row already exists
+      const { data: updatedRows, error: updateErr } = await supabase
+        .from('studio_settings')
+        .update({ value: text })
+        .eq('key', 'studio_announcement')
+        .select('key');
+
+      if (!updateErr && updatedRows && updatedRows.length > 0) {
+        lastTableErrors.studio_settings = null;
+        return { ok: true };
+      }
+
+      lastError = updateErr?.message || fallbackErr?.message || lastError;
+    } catch (err: unknown) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+
+    if (attempt < maxAttempts) {
+      await new Promise((resolve) => setTimeout(resolve, 650 * attempt));
+    }
+  }
+
+  lastTableErrors.studio_settings = lastError;
+  return { ok: false, error: lastError };
+}
+
+/**
+ * Fetch studio announcement ticker text directly from Supabase (tiny 1-row query with retry)
+ */
+export async function fetchStudioAnnouncementFromSupabase(maxAttempts = 2): Promise<string | null> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const { data, error } = await supabase
+        .from('studio_settings')
+        .select('value')
+        .eq('key', 'studio_announcement')
+        .maybeSingle();
+      if (!error && data && typeof data.value === 'string' && data.value.trim()) {
+        return data.value;
       }
     } catch {
       // retry below
     }
     if (attempt < maxAttempts) {
-      await new Promise((resolve) => setTimeout(resolve, 700 * attempt));
+      await new Promise((resolve) => setTimeout(resolve, 400 * attempt));
     }
   }
-  return false;
-}
-
-/**
- * Fetch studio announcement ticker text from Supabase
- */
-export async function fetchStudioAnnouncementFromSupabase(): Promise<string | null> {
-  try {
-    const { data, error } = await supabase
-      .from('studio_settings')
-      .select('value')
-      .eq('key', 'studio_announcement')
-      .maybeSingle();
-    if (error || !data) return null;
-    return data.value;
-  } catch {
-    return null;
-  }
+  return null;
 }
 
 /**
@@ -946,6 +992,21 @@ export function subscribeToStudioChatChannel(
         onAnnouncementBroadcast(payload.text);
       }
     })
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'studio_settings',
+        filter: 'key=eq.studio_announcement'
+      },
+      (change: any) => {
+        const val = change?.new?.value;
+        if (onAnnouncementBroadcast && typeof val === 'string' && val.trim()) {
+          onAnnouncementBroadcast(val);
+        }
+      }
+    )
     .on('presence', { event: 'sync' }, () => {
       const state = channel.presenceState<StudioChatPresenceUser>();
       const onlineMap = new Map<string, StudioChatPresenceUser>();
