@@ -160,26 +160,34 @@ export async function fetchAttendanceFromSupabase(): Promise<AttendanceLog[] | n
 }
 
 /**
- * Upsert attendance log in Supabase
+ * Upsert attendance log in Supabase with automatic retry so Check-In/Check-Out is never silently dropped
  */
-export async function upsertAttendanceInSupabase(log: AttendanceLog): Promise<boolean> {
-  try {
-    const { error } = await supabase.from('attendance_logs').upsert({
-      id: log.id,
-      emp_id: log.empId,
-      staff_name: log.staffName,
-      date: log.date,
-      date_formatted: log.dateFormatted,
-      check_in_time: log.checkInTime,
-      check_in_timestamp: log.checkInTimestamp,
-      check_out_time: log.checkOutTime,
-      is_checked_in: log.isCheckedIn,
-      total_minutes: log.totalMinutes
-    });
-    return !error;
-  } catch {
-    return false;
+export async function upsertAttendanceInSupabase(log: AttendanceLog, maxAttempts = 3): Promise<boolean> {
+  const payload = {
+    id: log.id,
+    emp_id: log.empId,
+    staff_name: log.staffName,
+    date: log.date,
+    date_formatted: log.dateFormatted,
+    check_in_time: log.checkInTime,
+    check_in_timestamp: log.checkInTimestamp,
+    check_out_time: log.checkOutTime,
+    is_checked_in: log.isCheckedIn,
+    total_minutes: log.totalMinutes
+  };
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const { error } = await supabase.from('attendance_logs').upsert(payload);
+      if (!error) return true;
+    } catch {
+      // retry on transient network/pool hiccup
+    }
+    if (attempt < maxAttempts) {
+      await new Promise((resolve) => setTimeout(resolve, 1200 * attempt));
+    }
   }
+  return false;
 }
 
 /**
@@ -649,14 +657,30 @@ export interface StudioChatPresenceUser {
   isBoss: boolean;
 }
 
+export interface StudioAttendanceBroadcastPayload {
+  log: AttendanceLog;
+  workLocation?: {
+    empId: string;
+    date: string;
+    loginTime: string;
+    location: WorkLocation;
+  };
+  dayMeta?: {
+    empId: string;
+    date: string;
+    meta: DayAttendanceMeta;
+  };
+}
+
 /**
- * Subscribe to the live Studio Chat Realtime WebSocket channel (Broadcast + Presence — zero Postgres pool usage)
+ * Subscribe to the live Studio Realtime WebSocket channel (Chat + Attendance Broadcast + Presence — zero Postgres pool usage)
  */
 export function subscribeToStudioChatChannel(
   currentUser: StudioChatPresenceUser,
   onIncomingMessage: (msg: ChatMessage) => void,
   _onRemoteHistoryUpdate: (messages: ChatMessage[]) => void,
-  onOnlineUsersChange: (users: StudioChatPresenceUser[]) => void
+  onOnlineUsersChange: (users: StudioChatPresenceUser[]) => void,
+  onAttendanceBroadcast?: (payload: StudioAttendanceBroadcastPayload) => void
 ): RealtimeChannel {
   const channel = supabase.channel('nandan-studio-chat-room', {
     config: {
@@ -669,6 +693,18 @@ export function subscribeToStudioChatChannel(
     .on('broadcast', { event: 'chat:message' }, ({ payload }) => {
       if (payload && typeof payload === 'object' && typeof payload.id === 'string') {
         onIncomingMessage(payload as ChatMessage);
+      }
+    })
+    .on('broadcast', { event: 'studio:attendance' }, ({ payload }) => {
+      if (
+        onAttendanceBroadcast &&
+        payload &&
+        typeof payload === 'object' &&
+        payload.log &&
+        typeof payload.log.id === 'string' &&
+        typeof payload.log.empId === 'string'
+      ) {
+        onAttendanceBroadcast(payload as StudioAttendanceBroadcastPayload);
       }
     })
     .on('presence', { event: 'sync' }, () => {

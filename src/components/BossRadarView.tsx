@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { AttendanceLog, AttendanceMetaStore, Deliverable, User, WorkLocationStore } from '../types.ts';
 import {
   findActiveOrTodayLog,
@@ -20,6 +20,7 @@ interface BossRadarViewProps {
   onOpenAssignModal: () => void;
   onOpenTeamIdsModal: () => void;
   onInspectUser: (user: User) => void;
+  onRefreshLive?: () => Promise<void> | void;
 }
 
 export const BossRadarView: React.FC<BossRadarViewProps> = ({
@@ -32,10 +33,31 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
   onOpenDownloadModal,
   onOpenAssignModal,
   onOpenTeamIdsModal,
-  onInspectUser
+  onInspectUser,
+  onRefreshLive
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [, setLiveTick] = useState(0);
   const today = getTodayDateString();
+
+  // Keep live shift durations ticking smoothly on the Director Console
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setLiveTick((t) => t + 1);
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const handleRefreshClick = async () => {
+    if (!onRefreshLive || isRefreshing) return;
+    setIsRefreshing(true);
+    try {
+      await onRefreshLive();
+    } finally {
+      window.setTimeout(() => setIsRefreshing(false), 500);
+    }
+  };
 
   const staffList = users.filter(u => !u.isBoss);
 
@@ -88,6 +110,18 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
             </p>
           </div>
           <div className="flex items-center gap-2.5 flex-wrap">
+            {onRefreshLive && (
+              <button
+                type="button"
+                onClick={handleRefreshClick}
+                disabled={isRefreshing}
+                title="Sync latest live attendance & deliverables now"
+                className="px-3.5 py-2.5 rounded-full bg-white/90 border border-slate-200/90 text-xs font-bold text-slate-700 hover:bg-emerald-50 hover:text-emerald-700 hover:border-emerald-200 transition-all shadow-sm flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+              >
+                <i className={`fa-solid fa-arrows-rotate text-emerald-600 text-xs ${isRefreshing ? 'animate-spin' : ''}`}></i>
+                <span>Refresh Live</span>
+              </button>
+            )}
             <button
               onClick={onOpenTeamIdsModal}
               className="px-4 py-2.5 rounded-full bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-all shadow-sm flex items-center gap-2 cursor-pointer"
@@ -274,12 +308,12 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
                         {isPresent ? (
                           todayLoc === 'Home' ? (
                             <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
-                              <span className="w-2 h-2 rounded-full bg-indigo-500 animate-pulse"></span> Work from Home
+                              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span> Active • Home
                             </span>
                           ) : (
                             <div className="flex flex-col items-center gap-0.5">
                               <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span> In Office
+                                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span> Active • In Office
                               </span>
                               {isReCheckInAllowed && (
                                 <span className="text-[9px] font-bold text-emerald-700">

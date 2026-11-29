@@ -37,6 +37,7 @@ import {
   fetchUsersFromSupabase,
   saveStudioAnnouncementInSupabase,
   saveStudioLogoInSupabase,
+  StudioAttendanceBroadcastPayload,
   StudioChatPresenceUser,
   subscribeToStudioChatChannel,
   supabase,
@@ -252,6 +253,102 @@ export default function App() {
   const hasSyncedUsersRef = useRef(false);
   const hasSyncedLogoRef = useRef(false);
   const retryTimerRef = useRef<number | null>(null);
+  const pendingAttendanceRef = useRef<Map<string, { log: AttendanceLog; savedAt: number; synced: boolean }>>(new Map());
+
+  const persistAndBroadcastAttendance = async (
+    log: AttendanceLog,
+    options?: {
+      workLocation?: {
+        empId: string;
+        date: string;
+        loginTime: string;
+        location: WorkLocation;
+        fallbackStore: WorkLocationStore;
+      };
+      dayMeta?: {
+        empId: string;
+        date: string;
+        meta: DayAttendanceMeta;
+        fallbackStore: AttendanceMetaStore;
+      };
+    }
+  ) => {
+    const nowMs = Date.now();
+    pendingAttendanceRef.current.set(log.id, { log, savedAt: nowMs, synced: false });
+
+    // 1. Instant real-time broadcast over existing WebSocket (0 Postgres connections — Boss sees Active in <0.3s)
+    const broadcastPayload: StudioAttendanceBroadcastPayload = {
+      log,
+      workLocation: options?.workLocation
+        ? {
+            empId: options.workLocation.empId,
+            date: options.workLocation.date,
+            loginTime: options.workLocation.loginTime,
+            location: options.workLocation.location
+          }
+        : undefined,
+      dayMeta: options?.dayMeta
+        ? {
+            empId: options.dayMeta.empId,
+            date: options.dayMeta.date,
+            meta: options.dayMeta.meta
+          }
+        : undefined
+    };
+
+    if (chatChannelRef.current) {
+      chatChannelRef.current
+        .send({
+          type: 'broadcast',
+          event: 'studio:attendance',
+          payload: broadcastPayload
+        })
+        .catch(() => {
+          // ignore broadcast failure — DB save below is source of truth
+        });
+    }
+
+    // 2. Save critical attendance_logs row FIRST (with 3x retry) before touching settings rows
+    const saved = await upsertAttendanceInSupabase(log, 3);
+    const currentPending = pendingAttendanceRef.current.get(log.id);
+    if (currentPending && currentPending.savedAt === nowMs) {
+      pendingAttendanceRef.current.set(log.id, {
+        log,
+        savedAt: nowMs,
+        synced: saved
+      });
+    }
+
+    // 3. Sequentially save metadata & work location (1 DB query at a time, never bursts pool)
+    if (options?.dayMeta) {
+      try {
+        const mergedMeta = await updateDayAttendanceMetaInSupabase(
+          options.dayMeta.empId,
+          options.dayMeta.date,
+          () => options.dayMeta!.meta,
+          options.dayMeta.fallbackStore
+        );
+        setAttendanceMeta(mergedMeta);
+      } catch {
+        // offline fallback
+      }
+    }
+
+    if (options?.workLocation) {
+      try {
+        const mergedLoc = await upsertEmployeeWorkLocationInSupabase(
+          options.workLocation.empId,
+          options.workLocation.date,
+          options.workLocation.loginTime,
+          options.workLocation.location,
+          options.workLocation.fallbackStore
+        );
+        setWorkLocations(mergedLoc);
+      } catch {
+        // offline fallback
+      }
+    }
+  };
 
   const applyBundledSettings = (bundled: Awaited<ReturnType<typeof fetchBundledStudioSettingsFromSupabase>>) => {
     if (!bundled) return false;
@@ -291,6 +388,16 @@ export default function App() {
       const shouldFetchUsers = fullSync || !hasSyncedUsersRef.current;
       const shouldFetchLogo = fullSync || !hasSyncedLogoRef.current;
 
+      // Retry any previously unsynced local Check-In / Check-Out before reading remote rows
+      for (const [id, entry] of Array.from(pendingAttendanceRef.current.entries())) {
+        if (!entry.synced) {
+          const ok = await upsertAttendanceInSupabase(entry.log, 2);
+          if (ok) {
+            pendingAttendanceRef.current.set(id, { ...entry, synced: true, savedAt: Date.now() });
+          }
+        }
+      }
+
       if (shouldFetchUsers) {
         const dbUsers = await fetchUsersFromSupabase();
         if (dbUsers && dbUsers.length > 0) {
@@ -302,7 +409,18 @@ export default function App() {
 
       const dbLogs = await fetchAttendanceFromSupabase();
       if (dbLogs && dbLogs.length > 0) {
-        setAttendanceLogs(dbLogs);
+        const nowMs = Date.now();
+        // Protect fresh/unsynced local Check-In/Check-Out rows from being reverted by an in-flight stale read
+        const mergedById = new Map<string, AttendanceLog>();
+        dbLogs.forEach((l) => mergedById.set(l.id, l));
+        for (const [id, entry] of Array.from(pendingAttendanceRef.current.entries())) {
+          if (!entry.synced || nowMs - entry.savedAt < 20000) {
+            mergedById.set(id, entry.log);
+          } else {
+            pendingAttendanceRef.current.delete(id);
+          }
+        }
+        setAttendanceLogs(Array.from(mergedById.values()));
         anySuccess = true;
       }
 
@@ -371,14 +489,14 @@ export default function App() {
       runCloudSync(false);
     };
 
-    // 45s + small per-tab jitter so all studio PCs never hit the DB pool at the exact same second
-    const jitterMs = Math.floor(Math.random() * 5000);
+    // 20s + small per-tab jitter (sequential 1-query-at-a-time) so Boss sees live updates reliably without stressing DB pool
+    const jitterMs = Math.floor(Math.random() * 4000);
     const interval = setInterval(() => {
       checkDateRollover();
       if (document.visibilityState === 'visible') {
         runCloudSync(false);
       }
-    }, 45000 + jitterMs);
+    }, 20000 + jitterMs);
 
     const onFocusSync = () => syncIfNeeded(8000);
     const onOnlineSync = () => {
@@ -491,6 +609,47 @@ export default function App() {
       },
       (onlineUsersList) => {
         setOnlineChatUsers(onlineUsersList);
+      },
+      (attendanceEvent) => {
+        const incomingLog = attendanceEvent.log;
+        pendingAttendanceRef.current.set(incomingLog.id, {
+          log: incomingLog,
+          savedAt: Date.now(),
+          synced: true
+        });
+        setAttendanceLogs((prev) => {
+          const exists = prev.some((l) => l.id === incomingLog.id);
+          if (exists) {
+            return prev.map((l) => (l.id === incomingLog.id ? incomingLog : l));
+          }
+          return [incomingLog, ...prev];
+        });
+        if (attendanceEvent.workLocation) {
+          const wl = attendanceEvent.workLocation;
+          setWorkLocations((prev) => ({
+            latestByEmp: {
+              ...prev.latestByEmp,
+              [wl.empId]: { location: wl.location, loginTime: wl.loginTime, date: wl.date }
+            },
+            byDate: {
+              ...prev.byDate,
+              [`${wl.empId}__${wl.date}`]: wl.location
+            }
+          }));
+        }
+        if (attendanceEvent.dayMeta) {
+          const dm = attendanceEvent.dayMeta;
+          const key = getAttendanceMetaKey(dm.empId, dm.date);
+          setAttendanceMeta((prev) => ({
+            byKey: {
+              ...prev.byKey,
+              [key]: dm.meta
+            }
+          }));
+        }
+        if (currentUser.isBoss && incomingLog.isCheckedIn && incomingLog.empId !== currentUser.id) {
+          playChime();
+        }
       }
     );
 
@@ -813,17 +972,14 @@ export default function App() {
     }
 
     playChime();
-    upsertAttendanceInSupabase(resumedLog);
-    updateDayAttendanceMetaInSupabase(
-      empId,
-      today,
-      () => nextDayMeta,
-      nextMetaStore
-    )
-      .then((merged) => setAttendanceMeta(merged))
-      .catch(() => {
-        // offline fallback
-      });
+    persistAndBroadcastAttendance(resumedLog, {
+      dayMeta: {
+        empId,
+        date: today,
+        meta: nextDayMeta,
+        fallbackStore: nextMetaStore
+      }
+    });
 
     fetch('/api/attendance/check-in', {
       method: 'POST',
@@ -871,6 +1027,16 @@ export default function App() {
     // browser sessions without re-login always save & display the original login mode
     const existingDateLoc = workLocations.byDate?.[`${currentUser.id}__${today}`];
     const existingLatest = workLocations.latestByEmp?.[currentUser.id];
+    let pendingWorkLocationOption:
+      | {
+          empId: string;
+          date: string;
+          loginTime: string;
+          location: WorkLocation;
+          fallbackStore: WorkLocationStore;
+        }
+      | undefined;
+
     if (existingDateLoc !== todayLoc || !existingLatest || existingLatest.date !== today || existingLatest.location !== todayLoc) {
       const preservedLoginTime =
         existingLatest && existingLatest.date === today && existingLatest.loginTime
@@ -887,17 +1053,13 @@ export default function App() {
         }
       };
       setWorkLocations(nextWorkLocStore);
-      upsertEmployeeWorkLocationInSupabase(
-        currentUser.id,
-        today,
-        preservedLoginTime,
-        todayLoc,
-        nextWorkLocStore
-      )
-        .then((merged) => setWorkLocations(merged))
-        .catch(() => {
-          // offline fallback
-        });
+      pendingWorkLocationOption = {
+        empId: currentUser.id,
+        date: today,
+        loginTime: preservedLoginTime,
+        location: todayLoc,
+        fallbackStore: nextWorkLocStore
+      };
     }
 
     // Preserve prior completed sessions today (for Home multiple check-in or Boss-approved Office re-check-in)
@@ -974,19 +1136,17 @@ export default function App() {
       );
     }
 
-    upsertAttendanceInSupabase(targetLog);
-    updateDayAttendanceMetaInSupabase(
-      currentUser.id,
-      today,
-      () => nextDayMeta,
-      nextMetaStore
-    )
-      .then((merged) => setAttendanceMeta(merged))
-      .catch(() => {
-        // offline fallback
-      });
-
     playChime();
+
+    await persistAndBroadcastAttendance(targetLog, {
+      dayMeta: {
+        empId: currentUser.id,
+        date: today,
+        meta: nextDayMeta,
+        fallbackStore: nextMetaStore
+      },
+      workLocation: pendingWorkLocationOption
+    });
 
     // Node.js Express server sync
     try {
@@ -1073,19 +1233,16 @@ export default function App() {
       prev.map((log) => (log.id === activeLog.id ? updatedLog : log))
     );
 
-    upsertAttendanceInSupabase(updatedLog);
-    updateDayAttendanceMetaInSupabase(
-      currentUser.id,
-      logDate,
-      () => nextDayMeta,
-      nextMetaStore
-    )
-      .then((merged) => setAttendanceMeta(merged))
-      .catch(() => {
-        // offline fallback
-      });
-
     playChime();
+
+    await persistAndBroadcastAttendance(updatedLog, {
+      dayMeta: {
+        empId: currentUser.id,
+        date: logDate,
+        meta: nextDayMeta,
+        fallbackStore: nextMetaStore
+      }
+    });
 
     // Node.js Express server sync
     try {
@@ -1669,6 +1826,7 @@ export default function App() {
                 onOpenAssignModal={() => setIsAssignModalOpen(true)}
                 onOpenTeamIdsModal={() => setIsRegisterModalOpen(true)}
                 onInspectUser={(u) => setInspectingUser(u)}
+                onRefreshLive={() => runCloudSync(false)}
               />
             )}
           </main>
