@@ -1686,6 +1686,23 @@ export default function App() {
     }));
   };
 
+  const syncLatestAttendanceForChat = async () => {
+    const dbLogs = await fetchAttendanceFromSupabase();
+    if (dbLogs !== null) {
+      const nowMs = Date.now();
+      const mergedById = new Map<string, AttendanceLog>();
+      dbLogs.forEach((l) => mergedById.set(l.id, l));
+      for (const [id, entry] of Array.from(pendingAttendanceRef.current.entries())) {
+        if (!entry.synced || nowMs - entry.savedAt < 20000) {
+          mergedById.set(id, entry.log);
+        }
+      }
+      if (mergedById.size > 0) {
+        setAttendanceLogs(Array.from(mergedById.values()));
+      }
+    }
+  };
+
   const handleRefreshChat = async () => {
     try {
       if (pendingChatMessagesRef.current.size > 0) {
@@ -1705,17 +1722,21 @@ export default function App() {
         );
       } else {
         await runCloudSync(false);
+        return;
       }
+      await syncLatestAttendanceForChat();
     } catch {
       await runCloudSync(false);
     }
   };
 
-  // Fast 4-second live chat sync while Studio Chat modal is open (1 lightweight single-row query)
+  // Fast 4-second live chat sync while Studio Chat modal is open (+ attendance online refresh every 12s)
   useEffect(() => {
     if (!isChatModalOpen || !currentUser) return;
+    let tickCount = 0;
     const chatPoll = window.setInterval(() => {
       if (document.visibilityState !== 'visible') return;
+      tickCount += 1;
       if (pendingChatMessagesRef.current.size > 0) {
         flushPendingChatMessages();
         return;
@@ -1727,6 +1748,11 @@ export default function App() {
               const merged = mergeChatMessages(prev, remote);
               markChatAsReadForCurrentUser(merged);
               return merged;
+            });
+          }
+          if (tickCount % 3 === 0) {
+            syncLatestAttendanceForChat().catch(() => {
+              // ignore transient poll hiccup
             });
           }
         })

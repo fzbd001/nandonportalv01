@@ -217,13 +217,13 @@ export const StudioChatModal: React.FC<StudioChatModalProps> = ({
         className="bg-white border border-slate-200/90 max-w-5xl w-full h-[88vh] max-h-[780px] rounded-3xl flex shadow-2xl overflow-hidden relative"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Left Sidebar: Team Members Directory */}
+        {/* Left Sidebar: Team Members Directory (always visible on sm+ screens, drawer on phones) */}
         <aside
           className={`${
             isMobileSidebarOpen
-              ? 'flex absolute inset-y-0 left-0 z-30 shadow-2xl'
-              : 'hidden md:flex'
-          } w-[268px] lg:w-[288px] flex-shrink-0 flex-col bg-slate-50/95 border-r border-slate-200/80`}
+              ? 'flex absolute inset-y-0 left-0 z-30 shadow-2xl w-[268px]'
+              : 'hidden sm:flex sm:w-[220px] md:w-[260px] lg:w-[284px]'
+          } flex-shrink-0 flex-col bg-slate-50/95 border-r border-slate-200/80`}
         >
           {/* Sidebar Top Brand */}
           <div className="px-4 py-4 border-b border-slate-200/80 flex items-center justify-between gap-2.5 flex-shrink-0">
@@ -243,7 +243,7 @@ export const StudioChatModal: React.FC<StudioChatModalProps> = ({
             <button
               type="button"
               onClick={() => setIsMobileSidebarOpen(false)}
-              className="md:hidden w-8 h-8 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 flex items-center justify-center cursor-pointer"
+              className="sm:hidden w-8 h-8 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 flex items-center justify-center cursor-pointer"
               title="Close team sidebar"
             >
               <i className="fa-solid fa-xmark text-xs"></i>
@@ -327,7 +327,7 @@ export const StudioChatModal: React.FC<StudioChatModalProps> = ({
         {/* Mobile backdrop when sidebar open */}
         {isMobileSidebarOpen && (
           <div
-            className="md:hidden absolute inset-0 bg-slate-900/25 z-20"
+            className="sm:hidden absolute inset-0 bg-slate-900/25 z-20"
             onClick={() => setIsMobileSidebarOpen(false)}
           />
         )}
@@ -340,25 +340,28 @@ export const StudioChatModal: React.FC<StudioChatModalProps> = ({
               <button
                 type="button"
                 onClick={() => setIsMobileSidebarOpen(true)}
-                className="md:hidden h-9 px-3 rounded-xl bg-slate-100 hover:bg-slate-200/80 text-slate-700 text-xs font-bold flex items-center gap-1.5 flex-shrink-0 cursor-pointer"
-                title="Show Studio Team"
+                className="sm:hidden h-9 px-3 rounded-xl bg-emerald-50 hover:bg-emerald-100/80 border border-emerald-200 text-emerald-800 text-xs font-bold flex items-center gap-1.5 flex-shrink-0 cursor-pointer"
+                title="Show Online Team Members"
               >
-                <i className="fa-solid fa-users text-rose-500"></i>
-                <span className="font-mono tabular-nums">{users.length}</span>
+                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+                <span>Online</span>
+                <span className="font-mono tabular-nums">{onlineCount}</span>
               </button>
 
               <div className="min-w-0">
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <h4 className="text-sm sm:text-base font-extrabold text-slate-900 tracking-tight truncate">
                     NANDAN Open Group Room
                   </h4>
-                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-600 flex-shrink-0">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
-                    Live
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200/80 px-2 py-0.5 rounded-full flex-shrink-0">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+                    {onlineCount} Online
                   </span>
                 </div>
-                <p className="text-[11.5px] font-medium text-slate-500 truncate">
-                  Director Nil Utpal &amp; all studio members · Click any teammate on the left to @mention
+                <p className="text-[11.5px] font-medium text-slate-500 truncate mt-0.5">
+                  {onlineMembers.length > 0
+                    ? `Online now: ${onlineMembers.map((m) => m.name).join(', ')}`
+                    : 'No team members checked in yet'}
                 </p>
               </div>
             </div>
