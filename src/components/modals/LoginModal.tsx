@@ -6,7 +6,7 @@ interface LoginModalProps {
   systemLogoutNotice?: string | null;
   onDismissNotice?: () => void;
   onOpenLogoModal: () => void;
-  onLogin: (empId: string, password: string, workLocation: WorkLocation) => boolean;
+  onLogin: (empId: string, password: string, workLocation: WorkLocation) => Promise<boolean> | boolean;
 }
 
 export const LoginModal: React.FC<LoginModalProps> = ({
@@ -20,14 +20,21 @@ export const LoginModal: React.FC<LoginModalProps> = ({
   const [empId, setEmpId] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!empId.trim() || !password.trim()) return;
-    const ok = onLogin(empId.trim(), password.trim(), workLocation);
-    if (!ok) {
-      setErrorMsg('Invalid ID or password. Please check with your Studio Director.');
+    if (!empId.trim() || !password.trim() || isSubmitting) return;
+    setIsSubmitting(true);
+    setErrorMsg('');
+    try {
+      const ok = await onLogin(empId.trim(), password.trim(), workLocation);
+      if (!ok) {
+        setErrorMsg('Invalid ID or password. Please check with your Studio Director.');
+      }
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -164,9 +171,11 @@ export const LoginModal: React.FC<LoginModalProps> = ({
 
           <button
             type="submit"
-            className="w-full py-3 rounded-2xl bg-gradient-to-r from-rose-500 to-rose-600 hover:from-rose-600 hover:to-rose-700 text-white font-bold text-xs uppercase tracking-wider shadow-lg shadow-rose-500/30 transition-all flex items-center justify-center gap-2 cursor-pointer"
+            disabled={isSubmitting}
+            className="w-full py-3 rounded-2xl bg-gradient-to-r from-rose-500 to-rose-600 hover:from-rose-600 hover:to-rose-700 active:scale-[0.98] disabled:opacity-60 text-white font-bold text-xs uppercase tracking-wider shadow-lg shadow-rose-500/30 transition-all flex items-center justify-center gap-2 cursor-pointer"
           >
-            <i className="fa-solid fa-arrow-right-to-bracket text-xs"></i> <span>SIGN IN</span>
+            <i className={`fa-solid ${isSubmitting ? 'fa-spinner fa-spin' : 'fa-arrow-right-to-bracket'} text-xs`}></i>
+            <span>{isSubmitting ? 'SIGNING IN...' : 'SIGN IN'}</span>
           </button>
         </form>
 

@@ -88,15 +88,16 @@ export const UpdateTicker: React.FC<UpdateTickerProps> = ({
     });
   };
 
-  const handlePublish = async (e: React.FormEvent) => {
+  const handlePublish = (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = draftItems.map((t) => t.replace(/\s+/g, ' ').trim()).filter(Boolean);
     if (cleaned.length === 0) return;
 
-    await onSaveAnnouncement(serializeAnnouncements(cleaned));
+    // Fire instant optimistic save + realtime broadcast (background DB sync never freezes the modal)
+    void onSaveAnnouncement(serializeAnnouncements(cleaned));
     setIsModalOpen(false);
     setJustSaved(true);
-    setTimeout(() => setJustSaved(false), 2500);
+    setTimeout(() => setJustSaved(false), 3000);
   };
 
   const copies = Array.from({ length: repeatCount });
@@ -154,8 +155,8 @@ export const UpdateTicker: React.FC<UpdateTickerProps> = ({
         {isBoss && (
           <div className="flex-shrink-0 flex items-center gap-2">
             {justSaved && (
-              <span className="hidden sm:inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-lg whitespace-nowrap">
-                <i className="fa-solid fa-circle-check"></i> Updated
+              <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-lg whitespace-nowrap">
+                <i className="fa-solid fa-circle-check"></i> Published
               </span>
             )}
             <button
@@ -248,7 +249,7 @@ export const UpdateTicker: React.FC<UpdateTickerProps> = ({
                 <button
                   type="submit"
                   disabled={draftItems.every((t) => !t.trim())}
-                  className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-rose-600 to-rose-500 hover:from-rose-700 hover:to-rose-600 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-2 shadow-md transition-all cursor-pointer"
+                  className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-rose-600 to-rose-500 hover:from-rose-700 hover:to-rose-600 active:scale-95 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-2 shadow-md transition-all cursor-pointer"
                 >
                   <i className="fa-solid fa-paper-plane text-[11px]"></i>
                   <span>Publish Ticker</span>

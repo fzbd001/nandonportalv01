@@ -264,6 +264,7 @@ export default function App() {
     Map<string, { empId: string; date: string; loginTime: string; location: WorkLocation; savedAt: number }>
   >(new Map());
   const lastAutoLocSyncRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
+  const pendingAnnouncementRef = useRef<{ text: string; savedAt: number } | null>(null);
   const pendingChatMessagesRef = useRef<Map<string, ChatMessage>>(new Map());
   const chatMessagesRef = useRef<ChatMessage[]>(chatMessages);
 
@@ -488,8 +489,14 @@ export default function App() {
   const applyBundledSettings = (bundled: Awaited<ReturnType<typeof fetchBundledStudioSettingsFromSupabase>>) => {
     if (!bundled) return false;
     if (bundled.announcement) {
-      setAnnouncement(bundled.announcement);
-      safeSetStorage(STORAGE_KEYS.ANNOUNCEMENT, bundled.announcement);
+      const pendingAnn = pendingAnnouncementRef.current;
+      if (!pendingAnn || Date.now() - pendingAnn.savedAt >= 25000 || bundled.announcement === pendingAnn.text) {
+        if (pendingAnn && bundled.announcement === pendingAnn.text) {
+          pendingAnnouncementRef.current = null;
+        }
+        setAnnouncement(bundled.announcement);
+        safeSetStorage(STORAGE_KEYS.ANNOUNCEMENT, bundled.announcement);
+      }
     }
     if (bundled.workLocations) {
       const mergedLoc = mergeRemoteWorkLocations(bundled.workLocations);
@@ -585,7 +592,7 @@ export default function App() {
       }
 
       const dbDeliv = await fetchDeliverablesFromSupabase();
-      if (dbDeliv && dbDeliv.length > 0) {
+      if (dbDeliv !== null) {
         setDeliverables(dbDeliv);
         anySuccess = true;
       }
@@ -895,6 +902,11 @@ export default function App() {
               // ignore broadcast error
             });
         }
+      },
+      (incomingAnnouncement) => {
+        pendingAnnouncementRef.current = { text: incomingAnnouncement, savedAt: Date.now() };
+        setAnnouncement(incomingAnnouncement);
+        safeSetStorage(STORAGE_KEYS.ANNOUNCEMENT, incomingAnnouncement);
       }
     );
 
@@ -1347,9 +1359,12 @@ export default function App() {
   const handleCheckIn = async () => {
     if (!currentUser) return;
     const today = getTodayDateString();
+    const myNormId = currentUser.id.trim().toLowerCase();
     const activeOrToday = findActiveOrTodayLog(attendanceLogs, currentUser.id, today);
     if (activeOrToday?.isCheckedIn) return;
-    const existing = attendanceLogs.find((a) => a.empId === currentUser.id && a.date === today);
+    const existing = attendanceLogs.find(
+      (a) => (a.empId || '').trim().toLowerCase() === myNormId && a.date === today
+    );
     if (existing?.isCheckedIn) return;
 
     const todayLoc: WorkLocation =
@@ -1472,7 +1487,7 @@ export default function App() {
         totalMinutes: priorCompletedMins
       };
       setAttendanceLogs((prev) =>
-        prev.map((a) => (a.empId === currentUser.id && a.date === today ? targetLog : a))
+        prev.map((a) => ((a.empId || '').trim().toLowerCase() === myNormId && a.date === today ? targetLog : a))
       );
     }
 
@@ -1503,10 +1518,11 @@ export default function App() {
   const handleCheckOut = async () => {
     if (!currentUser) return;
     const today = getTodayDateString();
+    const myNormId = currentUser.id.trim().toLowerCase();
     const candidateLog = findActiveOrTodayLog(attendanceLogs, currentUser.id, today);
     const activeLog = candidateLog?.isCheckedIn
       ? candidateLog
-      : attendanceLogs.find((log) => log.empId === currentUser.id && log.isCheckedIn);
+      : attendanceLogs.find((log) => (log.empId || '').trim().toLowerCase() === myNormId && log.isCheckedIn);
     if (!activeLog) return;
 
     const logDate = activeLog.date || today;
@@ -1662,22 +1678,17 @@ export default function App() {
 
   const handleAdjustProgress = async (taskId: string, delta: number) => {
     if (!isCurrentEmployeeCheckedIn()) return;
-    let nextProg = 0;
-    let targetTask: Deliverable | undefined;
-    setDeliverables((prev) =>
-      prev.map((t) => {
-        if (t.id === taskId) {
-          nextProg = Math.min(100, Math.max(0, t.progress + delta));
-          targetTask = { ...t, progress: nextProg, completed: nextProg >= 100 };
-          return targetTask;
-        }
-        return t;
-      })
-    );
+    const currentTask = deliverables.find((t) => t.id === taskId);
+    if (!currentTask) return;
+    const nextProg = Math.min(100, Math.max(0, currentTask.progress + delta));
+    const targetTask: Deliverable = {
+      ...currentTask,
+      progress: nextProg,
+      completed: nextProg >= 100
+    };
 
-    if (targetTask) {
-      upsertDeliverableInSupabase(targetTask);
-    }
+    setDeliverables((prev) => prev.map((t) => (t.id === taskId ? targetTask : t)));
+    void upsertDeliverableInSupabase(targetTask);
 
     try {
       await fetch(`/api/deliverables/${taskId}`, {
@@ -1692,27 +1703,18 @@ export default function App() {
 
   const handleToggleCompleted = async (taskId: string) => {
     if (!isCurrentEmployeeCheckedIn()) return;
-    let completedVal = false;
-    let targetTask: Deliverable | undefined;
-    setDeliverables((prev) =>
-      prev.map((t) => {
-        if (t.id === taskId) {
-          completedVal = t.progress < 100;
-          targetTask = {
-            ...t,
-            completed: completedVal,
-            progress: completedVal ? 100 : 0
-          };
-          return targetTask;
-        }
-        return t;
-      })
-    );
-    playChime();
+    const currentTask = deliverables.find((t) => t.id === taskId);
+    if (!currentTask) return;
+    const completedVal = currentTask.progress < 100;
+    const targetTask: Deliverable = {
+      ...currentTask,
+      completed: completedVal,
+      progress: completedVal ? 100 : 0
+    };
 
-    if (targetTask) {
-      upsertDeliverableInSupabase(targetTask);
-    }
+    setDeliverables((prev) => prev.map((t) => (t.id === taskId ? targetTask : t)));
+    playChime();
+    void upsertDeliverableInSupabase(targetTask);
 
     try {
       await fetch(`/api/deliverables/${taskId}`, {
@@ -1782,64 +1784,81 @@ export default function App() {
     );
   };
 
-  // Auth handlers
-  const handleLogin = (empId: string, passwordInput: string, workLocation: WorkLocation): boolean => {
-    const user = users.find(
-      (u) =>
-        u.id.toLowerCase() === empId.toLowerCase() ||
-        (u.isBoss && (empId.toLowerCase() === 'boss123' || empId.toLowerCase() === 'boss-01'))
-    );
-    if (!user) return false;
+  // Auth handlers (checks local cache first, then fetches latest cloud roster once if not matched)
+  const handleLogin = async (
+    empId: string,
+    passwordInput: string,
+    workLocation: WorkLocation
+  ): Promise<boolean> => {
+    const findMatchedUser = (list: User[]): User | undefined =>
+      list.find(
+        (u) =>
+          u.id.toLowerCase() === empId.toLowerCase() ||
+          (u.isBoss && (empId.toLowerCase() === 'boss123' || empId.toLowerCase() === 'boss-01'))
+      );
 
-    const isValid = user.password === passwordInput;
-
-    if (isValid) {
-      const today = getTodayDateString();
-      const loginTime = formatTime12h(new Date());
-      const nextStore: WorkLocationStore = {
-        latestByEmp: {
-          ...workLocations.latestByEmp,
-          [user.id]: { location: workLocation, loginTime, date: today }
-        },
-        byDate: {
-          ...workLocations.byDate,
-          [`${user.id}__${today}`]: workLocation
+    let user = findMatchedUser(users);
+    if (!user || user.password !== passwordInput) {
+      // Refresh cloud user roster once in case Boss just added this ID or updated their password
+      try {
+        const freshUsers = await fetchUsersFromSupabase(2);
+        if (freshUsers && freshUsers.length > 0) {
+          setUsers(freshUsers);
+          hasSyncedUsersRef.current = true;
+          lastUsersSyncAtRef.current = Date.now();
+          user = findMatchedUser(freshUsers);
         }
-      };
-      setWorkLocations(nextStore);
-      setActiveSessionLocation(workLocation);
-      safeSetStorage(STORAGE_KEYS.ACTIVE_SESSION_LOCATION, workLocation);
-      pendingWorkLocationRef.current.set(`${user.id}__${today}`, {
-        empId: user.id,
-        date: today,
-        loginTime,
-        location: workLocation,
-        savedAt: Date.now()
-      });
-      upsertEmployeeWorkLocationInSupabase(user.id, today, loginTime, workLocation, nextStore, 3)
-        .then((merged) => {
-          setWorkLocations(merged);
-          if (chatChannelRef.current) {
-            chatChannelRef.current
-              .send({
-                type: 'broadcast',
-                event: 'studio:work_location',
-                payload: { empId: user.id, date: today, loginTime, location: workLocation }
-              })
-              .catch(() => {
-                // ignore broadcast error
-              });
-          }
-        })
-        .catch(() => {
-          // offline fallback
-        });
-      setSystemLogoutNotice(null);
-      setCurrentUser(user);
-      playChime();
-      return true;
+      } catch {
+        // fallback to local list
+      }
     }
-    return false;
+
+    if (!user || user.password !== passwordInput) return false;
+
+    const today = getTodayDateString();
+    const loginTime = formatTime12h(new Date());
+    const nextStore: WorkLocationStore = {
+      latestByEmp: {
+        ...workLocations.latestByEmp,
+        [user.id]: { location: workLocation, loginTime, date: today }
+      },
+      byDate: {
+        ...workLocations.byDate,
+        [`${user.id}__${today}`]: workLocation
+      }
+    };
+    setWorkLocations(nextStore);
+    setActiveSessionLocation(workLocation);
+    safeSetStorage(STORAGE_KEYS.ACTIVE_SESSION_LOCATION, workLocation);
+    pendingWorkLocationRef.current.set(`${user.id}__${today}`, {
+      empId: user.id,
+      date: today,
+      loginTime,
+      location: workLocation,
+      savedAt: Date.now()
+    });
+    upsertEmployeeWorkLocationInSupabase(user.id, today, loginTime, workLocation, nextStore, 3)
+      .then((merged) => {
+        setWorkLocations(merged);
+        if (chatChannelRef.current) {
+          chatChannelRef.current
+            .send({
+              type: 'broadcast',
+              event: 'studio:work_location',
+              payload: { empId: user!.id, date: today, loginTime, location: workLocation }
+            })
+            .catch(() => {
+              // ignore broadcast error
+            });
+        }
+      })
+      .catch(() => {
+        // offline fallback
+      });
+    setSystemLogoutNotice(null);
+    setCurrentUser(user);
+    playChime();
+    return true;
   };
 
   const handleSignOut = () => {
@@ -1886,35 +1905,28 @@ export default function App() {
 
   // Update an employee's password (Boss)
   const handleUpdateEmployeePassword = (userId: string, newPassword: string) => {
-    let updatedUser: User | undefined;
-    setUsers((prev) =>
-      prev.map((u) => {
-        if (u.id === userId) {
-          updatedUser = { ...u, password: newPassword };
-          return updatedUser;
-        }
-        return u;
-      })
-    );
+    const targetUser = users.find((u) => u.id === userId);
+    if (!targetUser) return;
+    const updatedUser: User = { ...targetUser, password: newPassword };
+
+    setUsers((prev) => prev.map((u) => (u.id === userId ? updatedUser : u)));
     playChime();
 
-    if (updatedUser) {
-      upsertUserInSupabase(updatedUser);
-      fetch(`/api/users/${userId}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: newPassword })
-      }).catch(() => {
-        // offline fallback
-      });
-    }
+    void upsertUserInSupabase(updatedUser);
+    fetch(`/api/users/${userId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: newPassword })
+    }).catch(() => {
+      // offline fallback
+    });
   };
 
   // Delete an employee account (Boss)
   const handleDeleteEmployee = (userId: string) => {
     setUsers((prev) => prev.filter((u) => u.id !== userId || u.isBoss));
     playChime();
-    deleteUserFromSupabase(userId);
+    void deleteUserFromSupabase(userId);
 
     fetch(`/api/users/${userId}`, {
       method: 'DELETE'
@@ -1927,21 +1939,35 @@ export default function App() {
   const handleSaveLogo = (logo: string) => {
     setSavedLogo(logo);
     safeSetStorage(STORAGE_KEYS.LOGO, logo);
-    saveStudioLogoInSupabase(logo);
+    void saveStudioLogoInSupabase(logo);
   };
 
   const handleResetLogo = () => {
     setSavedLogo(null);
     safeRemoveStorage(STORAGE_KEYS.LOGO);
-    saveStudioLogoInSupabase(null);
+    void saveStudioLogoInSupabase(null);
   };
 
-  // Studio announcement ticker handler (Boss)
-  const handleSaveAnnouncement = async (newText: string) => {
+  // Studio announcement ticker handler (Boss) — instant 0ms UI + WebSocket broadcast + background DB save
+  const handleSaveAnnouncement = (newText: string) => {
+    pendingAnnouncementRef.current = { text: newText, savedAt: Date.now() };
     setAnnouncement(newText);
     safeSetStorage(STORAGE_KEYS.ANNOUNCEMENT, newText);
-    await saveStudioAnnouncementInSupabase(newText);
     playChime();
+
+    if (chatChannelRef.current) {
+      chatChannelRef.current
+        .send({
+          type: 'broadcast',
+          event: 'studio:announcement',
+          payload: { text: newText }
+        })
+        .catch(() => {
+          // ignore broadcast error
+        });
+    }
+
+    void saveStudioAnnouncementInSupabase(newText, 3);
   };
 
   // Notifications mark read

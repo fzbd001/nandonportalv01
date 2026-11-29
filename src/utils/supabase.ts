@@ -313,57 +313,83 @@ export async function fetchDeliverablesFromSupabase(): Promise<Deliverable[] | n
 }
 
 /**
- * Upsert deliverable in Supabase
+ * Upsert deliverable in Supabase with automatic retry
  */
-export async function upsertDeliverableInSupabase(deliverable: Deliverable): Promise<boolean> {
-  try {
-    const { error } = await supabase.from('deliverables').upsert({
-      id: deliverable.id,
-      emp_id: deliverable.empId,
-      category: deliverable.category,
-      title: deliverable.title,
-      notes: deliverable.notes,
-      progress: deliverable.progress,
-      completed: deliverable.completed,
-      timestamp: deliverable.timestamp,
-      date: deliverable.date
-    });
-    return !error;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Delete deliverable from Supabase
- */
-export async function deleteDeliverableFromSupabase(id: string): Promise<boolean> {
-  try {
-    const { error } = await supabase.from('deliverables').delete().eq('id', id);
-    return !error;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Save studio logo in Supabase
- */
-export async function saveStudioLogoInSupabase(logoDataUrl: string | null): Promise<boolean> {
-  try {
-    if (!logoDataUrl) {
-      await supabase.from('studio_settings').delete().eq('key', 'studio_logo');
-      return true;
+export async function upsertDeliverableInSupabase(
+  deliverable: Deliverable,
+  maxAttempts = 3
+): Promise<boolean> {
+  const payload = {
+    id: deliverable.id,
+    emp_id: deliverable.empId,
+    category: deliverable.category,
+    title: deliverable.title,
+    notes: deliverable.notes,
+    progress: deliverable.progress,
+    completed: deliverable.completed,
+    timestamp: deliverable.timestamp,
+    date: deliverable.date
+  };
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const { error } = await supabase.from('deliverables').upsert(payload);
+      if (!error) return true;
+    } catch {
+      // retry below
     }
-    const { error } = await supabase.from('studio_settings').upsert({
-      key: 'studio_logo',
-      value: logoDataUrl,
-      updated_at: new Date().toISOString()
-    });
-    return !error;
-  } catch {
-    return false;
+    if (attempt < maxAttempts) {
+      await new Promise((resolve) => setTimeout(resolve, 700 * attempt));
+    }
   }
+  return false;
+}
+
+/**
+ * Delete deliverable from Supabase with automatic retry
+ */
+export async function deleteDeliverableFromSupabase(id: string, maxAttempts = 3): Promise<boolean> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const { error } = await supabase.from('deliverables').delete().eq('id', id);
+      if (!error) return true;
+    } catch {
+      // retry below
+    }
+    if (attempt < maxAttempts) {
+      await new Promise((resolve) => setTimeout(resolve, 700 * attempt));
+    }
+  }
+  return false;
+}
+
+/**
+ * Save studio logo in Supabase with automatic retry
+ */
+export async function saveStudioLogoInSupabase(
+  logoDataUrl: string | null,
+  maxAttempts = 3
+): Promise<boolean> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      if (!logoDataUrl) {
+        const { error } = await supabase.from('studio_settings').delete().eq('key', 'studio_logo');
+        if (!error) return true;
+      } else {
+        const { error } = await supabase.from('studio_settings').upsert({
+          key: 'studio_logo',
+          value: logoDataUrl,
+          updated_at: new Date().toISOString()
+        });
+        if (!error) return true;
+      }
+    } catch {
+      // retry below
+    }
+    if (attempt < maxAttempts) {
+      await new Promise((resolve) => setTimeout(resolve, 700 * attempt));
+    }
+  }
+  return false;
 }
 
 /**
@@ -380,19 +406,31 @@ export async function fetchStudioLogoFromSupabase(): Promise<string | null> {
 }
 
 /**
- * Save studio announcement ticker text in Supabase
+ * Save studio announcement ticker text in Supabase with automatic retry
  */
-export async function saveStudioAnnouncementInSupabase(text: string): Promise<boolean> {
-  try {
-    const { error } = await supabase.from('studio_settings').upsert({
-      key: 'studio_announcement',
-      value: text,
-      updated_at: new Date().toISOString()
-    });
-    return !error;
-  } catch {
-    return false;
+export async function saveStudioAnnouncementInSupabase(
+  text: string,
+  maxAttempts = 3
+): Promise<boolean> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const { error } = await supabase.from('studio_settings').upsert({
+        key: 'studio_announcement',
+        value: text,
+        updated_at: new Date().toISOString()
+      });
+      if (!error) {
+        lastTableErrors.studio_settings = null;
+        return true;
+      }
+    } catch {
+      // retry below
+    }
+    if (attempt < maxAttempts) {
+      await new Promise((resolve) => setTimeout(resolve, 700 * attempt));
+    }
   }
+  return false;
 }
 
 /**
@@ -858,7 +896,8 @@ export function subscribeToStudioChatChannel(
   onOnlineUsersChange: (users: StudioChatPresenceUser[]) => void,
   onAttendanceBroadcast?: (payload: StudioAttendanceBroadcastPayload) => void,
   onWorkLocationBroadcast?: (payload: StudioWorkLocationBroadcastPayload) => void,
-  onSubscribed?: () => void
+  onSubscribed?: () => void,
+  onAnnouncementBroadcast?: (text: string) => void
 ): RealtimeChannel {
   const channel = supabase.channel('nandan-studio-chat-room', {
     config: {
@@ -895,6 +934,16 @@ export function subscribeToStudioChatChannel(
         (payload.location === 'Office' || payload.location === 'Home')
       ) {
         onWorkLocationBroadcast(payload as StudioWorkLocationBroadcastPayload);
+      }
+    })
+    .on('broadcast', { event: 'studio:announcement' }, ({ payload }) => {
+      if (
+        onAnnouncementBroadcast &&
+        payload &&
+        typeof payload === 'object' &&
+        typeof payload.text === 'string'
+      ) {
+        onAnnouncementBroadcast(payload.text);
       }
     })
     .on('presence', { event: 'sync' }, () => {
