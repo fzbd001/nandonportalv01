@@ -33,11 +33,9 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
   onOpenDownloadModal,
   onOpenAssignModal,
   onOpenTeamIdsModal,
-  onInspectUser,
-  onRefreshLive
+  onInspectUser
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
-  const [isRefreshing, setIsRefreshing] = useState(false);
   const [justApprovedMap, setJustApprovedMap] = useState<Record<string, boolean>>({});
   const [, setLiveTick] = useState(0);
   const today = getTodayDateString();
@@ -61,16 +59,6 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
     }, 30000);
     return () => window.clearInterval(timer);
   }, []);
-
-  const handleRefreshClick = async () => {
-    if (!onRefreshLive || isRefreshing) return;
-    setIsRefreshing(true);
-    try {
-      await onRefreshLive();
-    } finally {
-      window.setTimeout(() => setIsRefreshing(false), 500);
-    }
-  };
 
   const staffList = users.filter(u => !u.isBoss);
 
@@ -109,13 +97,13 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
     <div className="flex flex-col gap-6">
       {/* Boss Top Operations Console Card */}
       <section className="glass-panel rounded-3xl p-5 sm:p-6 flex flex-col gap-5">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+          <div className="min-w-0">
             <div className="flex items-center gap-2.5 flex-wrap">
               <h2 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight">
                 Director Live Operations Console
               </h2>
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-600 border border-slate-200">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-600 border border-slate-200 whitespace-nowrap">
                 <i className="fa-solid fa-earth-asia text-emerald-600 text-[10px]"></i>
                 Studio Date: {formatDateEnglish(new Date())} (BDT)
               </span>
@@ -124,34 +112,22 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
               Real-time global attendance radar, workflow monitoring &amp; confidential task delegation.
             </p>
           </div>
-          <div className="flex items-center gap-2.5 flex-wrap">
-            {onRefreshLive && (
-              <button
-                type="button"
-                onClick={handleRefreshClick}
-                disabled={isRefreshing}
-                title="Sync latest live attendance & deliverables now"
-                className="px-3.5 py-2.5 rounded-full bg-white/90 border border-slate-200/90 text-xs font-bold text-slate-700 hover:bg-emerald-50 hover:text-emerald-700 hover:border-emerald-200 transition-all shadow-sm flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
-              >
-                <i className={`fa-solid fa-arrows-rotate text-emerald-600 text-xs ${isRefreshing ? 'animate-spin' : ''}`}></i>
-                <span>Refresh Live</span>
-              </button>
-            )}
+          <div className="flex items-center justify-end gap-2 flex-wrap lg:flex-nowrap flex-shrink-0">
             <button
               onClick={onOpenTeamIdsModal}
-              className="px-4 py-2.5 rounded-full bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-all shadow-sm flex items-center gap-2 cursor-pointer"
+              className="px-3.5 py-2.5 rounded-full bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-all shadow-sm flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
             >
               <i className="fa-solid fa-id-card-clip text-rose-400 text-xs"></i> Team IDs &amp; Access
             </button>
             <button
               onClick={onOpenDownloadModal}
-              className="px-4 py-2.5 rounded-full bg-white/90 border border-slate-200/90 text-xs font-bold text-slate-700 hover:bg-slate-50 transition-all shadow-sm flex items-center gap-2 cursor-pointer"
+              className="px-3.5 py-2.5 rounded-full bg-white/90 border border-slate-200/90 text-xs font-bold text-slate-700 hover:bg-slate-50 transition-all shadow-sm flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
             >
               <i className="fa-solid fa-file-arrow-down text-rose-500 text-xs"></i> Download Report
             </button>
             <button
               onClick={onOpenAssignModal}
-              className="px-5 py-2.5 rounded-full bg-gradient-to-r from-rose-500 to-rose-600 text-white text-xs font-bold hover:shadow-lg hover:shadow-rose-500/30 transition-all flex items-center gap-2 cursor-pointer"
+              className="px-4 py-2.5 rounded-full bg-gradient-to-r from-rose-500 to-rose-600 text-white text-xs font-bold hover:shadow-lg hover:shadow-rose-500/30 transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
             >
               <i className="fa-solid fa-paper-plane text-xs"></i> Assign Job Directive
             </button>
