@@ -259,6 +259,9 @@ export default function App() {
   const retryTimerRef = useRef<number | null>(null);
   const pendingAttendanceRef = useRef<Map<string, { log: AttendanceLog; savedAt: number; synced: boolean }>>(new Map());
   const pendingDayMetaRef = useRef<Map<string, { meta: DayAttendanceMeta; savedAt: number }>>(new Map());
+  const pendingWorkLocationRef = useRef<
+    Map<string, { empId: string; date: string; loginTime: string; location: WorkLocation; savedAt: number }>
+  >(new Map());
   const pendingChatMessagesRef = useRef<Map<string, ChatMessage>>(new Map());
   const chatMessagesRef = useRef<ChatMessage[]>(chatMessages);
 
@@ -334,6 +337,16 @@ export default function App() {
     if (options?.dayMeta) {
       const metaKey = getAttendanceMetaKey(options.dayMeta.empId, options.dayMeta.date);
       pendingDayMetaRef.current.set(metaKey, { meta: options.dayMeta.meta, savedAt: nowMs });
+    }
+    if (options?.workLocation) {
+      const wl = options.workLocation;
+      pendingWorkLocationRef.current.set(`${wl.empId}__${wl.date}`, {
+        empId: wl.empId,
+        date: wl.date,
+        loginTime: wl.loginTime,
+        location: wl.location,
+        savedAt: nowMs
+      });
     }
 
     // 1. Instant real-time broadcast over existing WebSocket (0 Postgres connections — Boss/Staff see updates in <0.3s)
@@ -419,7 +432,8 @@ export default function App() {
           options.workLocation.date,
           options.workLocation.loginTime,
           options.workLocation.location,
-          options.workLocation.fallbackStore
+          options.workLocation.fallbackStore,
+          3
         );
         setWorkLocations(mergedLoc);
       } catch {
@@ -431,6 +445,25 @@ export default function App() {
     if (writeRes.ok) {
       sendBroadcast();
     }
+  };
+
+  const mergeRemoteWorkLocations = (remoteLoc: WorkLocationStore): WorkLocationStore => {
+    const nowMs = Date.now();
+    const latestByEmp = { ...remoteLoc.latestByEmp };
+    const byDate = { ...remoteLoc.byDate };
+    for (const [key, entry] of Array.from(pendingWorkLocationRef.current.entries())) {
+      if (nowMs - entry.savedAt < 20000) {
+        latestByEmp[entry.empId] = {
+          location: entry.location,
+          loginTime: entry.loginTime,
+          date: entry.date
+        };
+        byDate[key] = entry.location;
+      } else {
+        pendingWorkLocationRef.current.delete(key);
+      }
+    }
+    return { latestByEmp, byDate };
   };
 
   const mergeRemoteAttendanceMeta = (remoteMeta: AttendanceMetaStore): AttendanceMetaStore => {
@@ -457,8 +490,9 @@ export default function App() {
       safeSetStorage(STORAGE_KEYS.ANNOUNCEMENT, bundled.announcement);
     }
     if (bundled.workLocations) {
-      setWorkLocations(bundled.workLocations);
-      safeSetStorage(STORAGE_KEYS.WORK_LOCATIONS, JSON.stringify(bundled.workLocations));
+      const mergedLoc = mergeRemoteWorkLocations(bundled.workLocations);
+      setWorkLocations(mergedLoc);
+      safeSetStorage(STORAGE_KEYS.WORK_LOCATIONS, JSON.stringify(mergedLoc));
     }
     if (bundled.attendanceMeta) {
       const mergedMeta = mergeRemoteAttendanceMeta(bundled.attendanceMeta);
@@ -789,6 +823,13 @@ export default function App() {
         });
         if (attendanceEvent.workLocation) {
           const wl = attendanceEvent.workLocation;
+          pendingWorkLocationRef.current.set(`${wl.empId}__${wl.date}`, {
+            empId: wl.empId,
+            date: wl.date,
+            loginTime: wl.loginTime,
+            location: wl.location,
+            savedAt: nowMs
+          });
           setWorkLocations((prev) => ({
             latestByEmp: {
               ...prev.latestByEmp,
@@ -811,6 +852,25 @@ export default function App() {
             }
           }));
         }
+      },
+      (wl) => {
+        pendingWorkLocationRef.current.set(`${wl.empId}__${wl.date}`, {
+          empId: wl.empId,
+          date: wl.date,
+          loginTime: wl.loginTime,
+          location: wl.location,
+          savedAt: Date.now()
+        });
+        setWorkLocations((prev) => ({
+          latestByEmp: {
+            ...prev.latestByEmp,
+            [wl.empId]: { location: wl.location, loginTime: wl.loginTime, date: wl.date }
+          },
+          byDate: {
+            ...prev.byDate,
+            [`${wl.empId}__${wl.date}`]: wl.location
+          }
+        }));
       }
     );
 
@@ -1233,44 +1293,31 @@ export default function App() {
     const timeStr = formatTime12h(now);
     const metaKey = getAttendanceMetaKey(currentUser.id, today);
 
-    // Persist today's work location (Home/Office) on every day's Check-In so multi-day
-    // browser sessions without re-login always save & display the original login mode
-    const existingDateLoc = workLocations.byDate?.[`${currentUser.id}__${today}`];
+    // ALWAYS persist & broadcast today's active work location (From Office / From Home) on Check-In
+    // so Boss's screen is 100% synced with the employee's chosen login mode even if an earlier login save failed
     const existingLatest = workLocations.latestByEmp?.[currentUser.id];
-    let pendingWorkLocationOption:
-      | {
-          empId: string;
-          date: string;
-          loginTime: string;
-          location: WorkLocation;
-          fallbackStore: WorkLocationStore;
-        }
-      | undefined;
-
-    if (existingDateLoc !== todayLoc || !existingLatest || existingLatest.date !== today || existingLatest.location !== todayLoc) {
-      const preservedLoginTime =
-        existingLatest && existingLatest.date === today && existingLatest.loginTime
-          ? existingLatest.loginTime
-          : timeStr;
-      const nextWorkLocStore: WorkLocationStore = {
-        latestByEmp: {
-          ...workLocations.latestByEmp,
-          [currentUser.id]: { location: todayLoc, loginTime: preservedLoginTime, date: today }
-        },
-        byDate: {
-          ...workLocations.byDate,
-          [`${currentUser.id}__${today}`]: todayLoc
-        }
-      };
-      setWorkLocations(nextWorkLocStore);
-      pendingWorkLocationOption = {
-        empId: currentUser.id,
-        date: today,
-        loginTime: preservedLoginTime,
-        location: todayLoc,
-        fallbackStore: nextWorkLocStore
-      };
-    }
+    const preservedLoginTime =
+      existingLatest && existingLatest.date === today && existingLatest.location === todayLoc && existingLatest.loginTime
+        ? existingLatest.loginTime
+        : timeStr;
+    const nextWorkLocStore: WorkLocationStore = {
+      latestByEmp: {
+        ...workLocations.latestByEmp,
+        [currentUser.id]: { location: todayLoc, loginTime: preservedLoginTime, date: today }
+      },
+      byDate: {
+        ...workLocations.byDate,
+        [`${currentUser.id}__${today}`]: todayLoc
+      }
+    };
+    setWorkLocations(nextWorkLocStore);
+    const pendingWorkLocationOption = {
+      empId: currentUser.id,
+      date: today,
+      loginTime: preservedLoginTime,
+      location: todayLoc,
+      fallbackStore: nextWorkLocStore
+    };
 
     // Preserve prior completed sessions today (for Home multiple check-in or Boss-approved Office re-check-in)
     let existingSessions: WorkSession[] = dayMeta?.sessions ? [...dayMeta.sessions] : [];
@@ -1445,12 +1492,36 @@ export default function App() {
 
     playChime();
 
+    const existingLatestOut = workLocations.latestByEmp?.[currentUser.id];
+    const preservedLoginTimeOut =
+      existingLatestOut && existingLatestOut.date === logDate && existingLatestOut.location === todayLoc && existingLatestOut.loginTime
+        ? existingLatestOut.loginTime
+        : timeStr;
+    const nextWorkLocStoreOut: WorkLocationStore = {
+      latestByEmp: {
+        ...workLocations.latestByEmp,
+        [currentUser.id]: { location: todayLoc, loginTime: preservedLoginTimeOut, date: logDate }
+      },
+      byDate: {
+        ...workLocations.byDate,
+        [`${currentUser.id}__${logDate}`]: todayLoc
+      }
+    };
+    setWorkLocations(nextWorkLocStoreOut);
+
     await persistAndBroadcastAttendance(updatedLog, {
       dayMeta: {
         empId: currentUser.id,
         date: logDate,
         meta: nextDayMeta,
         fallbackStore: nextMetaStore
+      },
+      workLocation: {
+        empId: currentUser.id,
+        date: logDate,
+        loginTime: preservedLoginTimeOut,
+        location: todayLoc,
+        fallbackStore: nextWorkLocStoreOut
       }
     });
 
@@ -1654,8 +1725,28 @@ export default function App() {
       setWorkLocations(nextStore);
       setActiveSessionLocation(workLocation);
       safeSetStorage(STORAGE_KEYS.ACTIVE_SESSION_LOCATION, workLocation);
-      upsertEmployeeWorkLocationInSupabase(user.id, today, loginTime, workLocation, nextStore)
-        .then((merged) => setWorkLocations(merged))
+      pendingWorkLocationRef.current.set(`${user.id}__${today}`, {
+        empId: user.id,
+        date: today,
+        loginTime,
+        location: workLocation,
+        savedAt: Date.now()
+      });
+      upsertEmployeeWorkLocationInSupabase(user.id, today, loginTime, workLocation, nextStore, 3)
+        .then((merged) => {
+          setWorkLocations(merged);
+          if (chatChannelRef.current) {
+            chatChannelRef.current
+              .send({
+                type: 'broadcast',
+                event: 'studio:work_location',
+                payload: { empId: user.id, date: today, loginTime, location: workLocation }
+              })
+              .catch(() => {
+                // ignore broadcast error
+              });
+          }
+        })
         .catch(() => {
           // offline fallback
         });

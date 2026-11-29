@@ -156,12 +156,12 @@ export function getPersistentWorkLocation(
   date: string,
   sessionLocation?: WorkLocation | null
 ): WorkLocation | null {
+  if (sessionLocation === 'Home' || sessionLocation === 'Office') {
+    return sessionLocation;
+  }
   const dateKey = `${empId}__${date}`;
   if (store?.byDate && store.byDate[dateKey]) {
     return store.byDate[dateKey];
-  }
-  if (sessionLocation === 'Home' || sessionLocation === 'Office') {
-    return sessionLocation;
   }
   const latest = store?.latestByEmp?.[empId];
   if (latest?.location === 'Home' || latest?.location === 'Office') {

@@ -424,52 +424,77 @@ export async function saveWorkLocationsInSupabase(store: WorkLocationStore): Pro
 }
 
 /**
- * Fetch-merge-upsert a single employee's work location so concurrent logins do not overwrite each other
+ * Fetch-merge-upsert a single employee's work location with 3x retry so concurrent logins/check-ins never drop or overwrite each other
  */
 export async function upsertEmployeeWorkLocationInSupabase(
   empId: string,
   date: string,
   loginTime: string,
   location: WorkLocation,
-  fallbackStore?: WorkLocationStore
+  fallbackStore?: WorkLocationStore,
+  maxAttempts = 3
 ): Promise<WorkLocationStore> {
-  let remote: WorkLocationStore | null = null;
-  let readFailed = false;
-  try {
-    const { data, error } = await supabase
-      .from('studio_settings')
-      .select('value')
-      .eq('key', 'work_locations_v1')
-      .maybeSingle();
-    if (error) {
-      readFailed = true;
-    } else if (data?.value) {
-      const parsed = JSON.parse(data.value);
-      if (parsed && typeof parsed === 'object') {
-        remote = {
-          latestByEmp: parsed.latestByEmp && typeof parsed.latestByEmp === 'object' ? parsed.latestByEmp : {},
-          byDate: parsed.byDate && typeof parsed.byDate === 'object' ? parsed.byDate : {}
-        };
+  let finalNext: WorkLocationStore | null = null;
+  let lastError: string | null = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let remote: WorkLocationStore | null = null;
+    let readErrorMsg: string | null = null;
+
+    try {
+      const { data, error } = await supabase
+        .from('studio_settings')
+        .select('value')
+        .eq('key', 'work_locations_v1')
+        .maybeSingle();
+      if (error) {
+        readErrorMsg = error.message || error.code || 'Read failed';
+      } else if (data?.value) {
+        const parsed = JSON.parse(data.value);
+        if (parsed && typeof parsed === 'object') {
+          remote = {
+            latestByEmp: parsed.latestByEmp && typeof parsed.latestByEmp === 'object' ? parsed.latestByEmp : {},
+            byDate: parsed.byDate && typeof parsed.byDate === 'object' ? parsed.byDate : {}
+          };
+        }
       }
+    } catch (err: unknown) {
+      readErrorMsg = err instanceof Error ? err.message : String(err);
     }
-  } catch {
-    readFailed = true;
-  }
-  const base: WorkLocationStore = remote || fallbackStore || { latestByEmp: {}, byDate: {} };
-  const next: WorkLocationStore = {
-    latestByEmp: {
-      ...base.latestByEmp,
-      [empId]: { location, loginTime, date }
-    },
-    byDate: {
-      ...base.byDate,
-      [`${empId}__${date}`]: location
+
+    const base: WorkLocationStore = remote || fallbackStore || { latestByEmp: {}, byDate: {} };
+    const next: WorkLocationStore = {
+      latestByEmp: {
+        ...base.latestByEmp,
+        [empId]: { location, loginTime, date }
+      },
+      byDate: {
+        ...base.byDate,
+        [`${empId}__${date}`]: location
+      }
+    };
+    finalNext = next;
+
+    if (!readErrorMsg) {
+      const saved = await saveWorkLocationsInSupabase(next);
+      if (saved) {
+        lastTableErrors.studio_settings = null;
+        return next;
+      }
+      lastError = 'Failed to save work_locations_v1';
+    } else {
+      lastError = readErrorMsg;
     }
-  };
-  if (!readFailed) {
-    await saveWorkLocationsInSupabase(next);
+
+    if (attempt < maxAttempts) {
+      await new Promise((resolve) => setTimeout(resolve, 800 * attempt));
+    }
   }
-  return next;
+
+  if (lastError) {
+    lastTableErrors.studio_settings = lastError;
+  }
+  return finalNext || fallbackStore || { latestByEmp: {}, byDate: {} };
 }
 
 /**
@@ -787,6 +812,13 @@ export interface StudioAttendanceBroadcastPayload {
   };
 }
 
+export interface StudioWorkLocationBroadcastPayload {
+  empId: string;
+  date: string;
+  loginTime: string;
+  location: WorkLocation;
+}
+
 /**
  * Subscribe to the live Studio Realtime WebSocket channel (Chat + Attendance Broadcast + Presence — zero Postgres pool usage)
  */
@@ -795,7 +827,8 @@ export function subscribeToStudioChatChannel(
   onIncomingMessage: (msg: ChatMessage) => void,
   _onRemoteHistoryUpdate: (messages: ChatMessage[]) => void,
   onOnlineUsersChange: (users: StudioChatPresenceUser[]) => void,
-  onAttendanceBroadcast?: (payload: StudioAttendanceBroadcastPayload) => void
+  onAttendanceBroadcast?: (payload: StudioAttendanceBroadcastPayload) => void,
+  onWorkLocationBroadcast?: (payload: StudioWorkLocationBroadcastPayload) => void
 ): RealtimeChannel {
   const channel = supabase.channel('nandan-studio-chat-room', {
     config: {
@@ -820,6 +853,18 @@ export function subscribeToStudioChatChannel(
         typeof payload.log.empId === 'string'
       ) {
         onAttendanceBroadcast(payload as StudioAttendanceBroadcastPayload);
+      }
+    })
+    .on('broadcast', { event: 'studio:work_location' }, ({ payload }) => {
+      if (
+        onWorkLocationBroadcast &&
+        payload &&
+        typeof payload === 'object' &&
+        typeof payload.empId === 'string' &&
+        typeof payload.date === 'string' &&
+        (payload.location === 'Office' || payload.location === 'Home')
+      ) {
+        onWorkLocationBroadcast(payload as StudioWorkLocationBroadcastPayload);
       }
     })
     .on('presence', { event: 'sync' }, () => {
