@@ -303,8 +303,78 @@ export default function App() {
   const chatMessagesRef = useRef<ChatMessage[]>(chatMessages);
   const isFlushingChatRef = useRef(false);
   const needsAnotherChatFlushRef = useRef(false);
-  const [liveDirectiveToast, setLiveDirectiveToast] = useState<{ id: string; title: string; category: string } | null>(null);
+  const [liveDirectiveToast, setLiveDirectiveToast] = useState<{
+    id: string;
+    title: string;
+    category: string;
+    extraCount: number;
+  } | null>(null);
   const directiveToastTimerRef = useRef<number | null>(null);
+  const seenDirectiveIdsRef = useRef<Set<string>>(new Set());
+  const loginTimestampRef = useRef<number>(Date.now());
+
+  const triggerLiveDirectiveToast = (newTasks: Deliverable[]) => {
+    if (newTasks.length === 0) return;
+    const primary = newTasks[0];
+    const cleanTitle = primary.title.replace('[DIRECTOR DIRECTIVE]', '').trim() || primary.category;
+    setLiveDirectiveToast({
+      id: primary.id,
+      title: cleanTitle,
+      category: primary.category,
+      extraCount: Math.max(0, newTasks.length - 1)
+    });
+    if (directiveToastTimerRef.current !== null) {
+      window.clearTimeout(directiveToastTimerRef.current);
+    }
+    directiveToastTimerRef.current = window.setTimeout(() => {
+      setLiveDirectiveToast(null);
+      directiveToastTimerRef.current = null;
+    }, 12000);
+  };
+
+  // Seed seen directive IDs whenever the logged-in user changes so old tasks never re-trigger a live toast
+  useEffect(() => {
+    loginTimestampRef.current = Date.now();
+    const existing = new Set<string>();
+    deliverables.forEach((d) => {
+      if (d && d.id && d.title.includes('[DIRECTOR DIRECTIVE]')) {
+        existing.add(d.id);
+      }
+    });
+    seenDirectiveIdsRef.current = existing;
+    setLiveDirectiveToast(null);
+  }, [currentUser?.id]);
+
+  // Fallback live toast detection when a newly assigned directive arrives via polling or cross-tab storage
+  useEffect(() => {
+    if (!currentUser || currentUser.isBoss) return;
+    const myNormId = (currentUser.id || '').trim().toLowerCase();
+    const newlyArrived: Deliverable[] = [];
+
+    deliverables.forEach((task) => {
+      if (
+        !task ||
+        !task.id ||
+        !task.title.includes('[DIRECTOR DIRECTIVE]') ||
+        (task.empId || '').trim().toLowerCase() !== myNormId
+      ) {
+        return;
+      }
+      if (seenDirectiveIdsRef.current.has(task.id)) return;
+      seenDirectiveIdsRef.current.add(task.id);
+
+      // Extract creation timestamp from id (`del-<ms>-<idx>`) to ensure it was assigned after login
+      const match = /^del-(\d+)/.exec(task.id);
+      const createdTs = match ? Number(match[1]) : 0;
+      if (createdTs >= loginTimestampRef.current - 5000) {
+        newlyArrived.push(task);
+      }
+    });
+
+    if (newlyArrived.length > 0) {
+      triggerLiveDirectiveToast(newlyArrived);
+    }
+  }, [deliverables, currentUser?.id, currentUser?.isBoss]);
 
   const isRemoteLogNewerThanLocal = (remote: AttendanceLog, local: AttendanceLog): boolean => {
     const remoteTs = Number(remote.checkInTimestamp) || 0;
@@ -1178,22 +1248,28 @@ export default function App() {
             pendingDeliverablesRef.current.set(t.id, { task: t, savedAt: nowMs, synced: true });
           });
 
+          // Synchronously detect newly assigned Boss Directives BEFORE React 18 batched setDeliverables
           const myNormId = (currentUser.id || '').trim().toLowerCase();
-          let newlyAssignedForMe: Deliverable | null = null;
+          const newDirectivesForMe: Deliverable[] = [];
+          if (!currentUser.isBoss) {
+            incomingTasks.forEach((t) => {
+              if (
+                t &&
+                t.id &&
+                t.title.includes('[DIRECTOR DIRECTIVE]') &&
+                (t.empId || '').trim().toLowerCase() === myNormId &&
+                !seenDirectiveIdsRef.current.has(t.id)
+              ) {
+                seenDirectiveIdsRef.current.add(t.id);
+                newDirectivesForMe.push(t);
+              }
+            });
+          }
 
           setDeliverables((prev) => {
-            const existingIds = new Set(prev.map((d) => d.id));
             const byId = new Map<string, Deliverable>();
             // Put incoming new tasks first so newly assigned tasks show at the very top of Today's Deliverables
             incomingTasks.forEach((t) => {
-              if (
-                !existingIds.has(t.id) &&
-                !currentUser.isBoss &&
-                t.title.includes('[DIRECTOR DIRECTIVE]') &&
-                (t.empId || '').trim().toLowerCase() === myNormId
-              ) {
-                newlyAssignedForMe = t;
-              }
               byId.set(t.id, t);
             });
             prev.forEach((d) => {
@@ -1202,17 +1278,8 @@ export default function App() {
             return Array.from(byId.values());
           });
 
-          if (newlyAssignedForMe) {
-            const assigned: Deliverable = newlyAssignedForMe;
-            const cleanTitle = assigned.title.replace('[DIRECTOR DIRECTIVE]', '').trim() || assigned.category;
-            setLiveDirectiveToast({ id: assigned.id, title: cleanTitle, category: assigned.category });
-            if (directiveToastTimerRef.current !== null) {
-              window.clearTimeout(directiveToastTimerRef.current);
-            }
-            directiveToastTimerRef.current = window.setTimeout(() => {
-              setLiveDirectiveToast(null);
-              directiveToastTimerRef.current = null;
-            }, 9000);
+          if (newDirectivesForMe.length > 0) {
+            triggerLiveDirectiveToast(newDirectivesForMe);
           }
         }
       }
@@ -1438,7 +1505,7 @@ export default function App() {
     }
   }, [savedLogo]);
 
-  // Notifications generator (case-insensitive empId match so assigned directives always appear)
+  // Notifications generator (newest-first, case-insensitive empId match so new directives always appear at top)
   const notifications: NotificationItem[] = [];
   if (currentUser) {
     const myNormId = (currentUser.id || '').trim().toLowerCase();
@@ -1447,7 +1514,7 @@ export default function App() {
         const taskNormEmp = (task.empId || '').trim().toLowerCase();
         if (currentUser.isBoss || taskNormEmp === myNormId) {
           const assignedStaff = users.find((u) => (u.id || '').trim().toLowerCase() === taskNormEmp);
-          notifications.unshift({
+          notifications.push({
             id: `notif-${task.id}`,
             taskId: task.id,
             title: currentUser.isBoss
@@ -1465,7 +1532,7 @@ export default function App() {
     const todayStr = getTodayDateString();
     const myLog = findActiveOrTodayLog(attendanceLogs, currentUser.id, todayStr);
     if (myLog && myLog.isCheckedIn) {
-      notifications.unshift({
+      notifications.push({
         id: `notif-checkin-${currentUser.id}-${myLog.date}`,
         title: 'Shift Active',
         desc: `You checked in at ${myLog.checkInTime}. Creative operations running.`,
@@ -2703,44 +2770,54 @@ export default function App() {
           />
 
           {liveDirectiveToast && !currentUser.isBoss && (
-            <div className="w-full max-w-7xl mx-auto mb-4">
-              <div className="bg-rose-50 border border-rose-200 rounded-2xl px-4 py-3 flex items-center justify-between gap-3 shadow-sm">
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleNotificationClick({
-                      id: `notif-${liveDirectiveToast.id}`,
-                      taskId: liveDirectiveToast.id,
-                      title: 'New Director Directive Assigned',
-                      desc: liveDirectiveToast.title,
-                      time: 'Just now',
-                      icon: 'fa-bullhorn',
-                      iconBg: 'bg-rose-50 text-rose-600 border-rose-200'
-                    });
-                    setLiveDirectiveToast(null);
-                  }}
-                  className="flex items-center gap-3 text-left min-w-0 flex-1 cursor-pointer"
-                >
-                  <div className="w-9 h-9 rounded-xl bg-rose-600 text-white flex items-center justify-center flex-shrink-0 shadow-xs">
-                    <i className="fa-solid fa-bullhorn text-xs"></i>
+            <div className="fixed top-5 right-4 sm:right-6 z-[60] w-[calc(100vw-2rem)] max-w-sm animate-in fade-in slide-in-from-top-3 duration-200">
+              <div className="bg-white border-2 border-rose-500 rounded-2xl p-3.5 shadow-2xl shadow-rose-500/20 flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-rose-600 to-rose-500 text-white flex items-center justify-center flex-shrink-0 shadow-sm">
+                  <i className="fa-solid fa-bullhorn text-sm"></i>
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-extrabold uppercase tracking-wider text-rose-600">
+                      New Directive Assigned
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setLiveDirectiveToast(null)}
+                      className="w-6 h-6 rounded-full hover:bg-slate-100 text-slate-400 hover:text-slate-700 flex items-center justify-center flex-shrink-0 cursor-pointer"
+                      title="Dismiss"
+                    >
+                      <i className="fa-solid fa-xmark text-xs"></i>
+                    </button>
                   </div>
-                  <div className="min-w-0">
-                    <div className="text-xs font-extrabold text-rose-900">
-                      New Director Directive Assigned · {liveDirectiveToast.category}
-                    </div>
-                    <div className="text-xs font-semibold text-rose-700 truncate">
-                      {liveDirectiveToast.title} — Click to view task
-                    </div>
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setLiveDirectiveToast(null)}
-                  className="w-7 h-7 rounded-full hover:bg-rose-100 text-rose-500 flex items-center justify-center flex-shrink-0 cursor-pointer"
-                  title="Dismiss"
-                >
-                  <i className="fa-solid fa-xmark text-xs"></i>
-                </button>
+                  <p className="text-sm font-extrabold text-slate-900 mt-0.5 truncate">
+                    {liveDirectiveToast.title}
+                  </p>
+                  <p className="text-xs font-medium text-slate-500 truncate">
+                    {liveDirectiveToast.category}
+                    {liveDirectiveToast.extraCount > 0
+                      ? ` (+${liveDirectiveToast.extraCount} more assigned)`
+                      : ''}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleNotificationClick({
+                        id: `notif-${liveDirectiveToast.id}`,
+                        taskId: liveDirectiveToast.id,
+                        title: 'New Director Directive Assigned',
+                        desc: liveDirectiveToast.title,
+                        time: 'Just now',
+                        icon: 'fa-bullhorn',
+                        iconBg: 'bg-rose-50 text-rose-600 border-rose-200'
+                      });
+                      setLiveDirectiveToast(null);
+                    }}
+                    className="mt-2.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-rose-600 text-white text-[11px] font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <i className="fa-solid fa-arrow-down text-[10px]"></i>
+                    <span>View Task</span>
+                  </button>
+                </div>
               </div>
             </div>
           )}
