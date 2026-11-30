@@ -10,9 +10,11 @@ import {
   WorkLocationStore
 } from '../types.ts';
 import {
+  computeShiftMinutes,
   formatSessionLabel,
   getDayAttendanceMeta,
-  getWorkLocationForDate
+  getWorkLocationForDate,
+  isAttendanceRowActive
 } from '../utils/storage.ts';
 
 interface StaffViewProps {
@@ -24,6 +26,9 @@ interface StaffViewProps {
   workLocations: WorkLocationStore;
   staff5DayLogs: AttendanceLog[];
   deliverables: Deliverable[];
+  attendanceError?: string | null;
+  isAttendanceSaving?: boolean;
+  onDismissAttendanceError?: () => void;
   onCheckIn: () => void;
   onCheckOut: () => void;
   onCheckBossApproval?: () => Promise<void> | void;
@@ -42,6 +47,9 @@ export const StaffView: React.FC<StaffViewProps> = ({
   workLocations,
   staff5DayLogs,
   deliverables,
+  attendanceError,
+  isAttendanceSaving = false,
+  onDismissAttendanceError,
   onCheckIn,
   onCheckOut,
   onCheckBossApproval,
@@ -67,7 +75,7 @@ export const StaffView: React.FC<StaffViewProps> = ({
     }
   };
 
-  const isCheckedIn = Boolean(todayLog?.isCheckedIn);
+  const isCheckedIn = isAttendanceRowActive(todayLog);
   const effectiveLocation: WorkLocation = todayWorkLocation || 'Office';
   const hasCheckedOutToday = Boolean(
     todayLog &&
@@ -84,10 +92,10 @@ export const StaffView: React.FC<StaffViewProps> = ({
     hasCheckedOutToday &&
     !todayMeta?.reCheckInAllowed
   );
-  const isCheckInDisabled = isCheckedIn || isOfficeReCheckInBlocked;
+  const isCheckInDisabled = isCheckedIn || isOfficeReCheckInBlocked || isAttendanceSaving;
   const isDeliverablesLocked = Boolean(!currentUser.isBoss && !isCheckedIn);
 
-  // Live timer for active shift (accumulates completed sessions + active session)
+  // Live timer for active shift (computed from check_in_timestamp to now)
   useEffect(() => {
     if (!isCheckedIn || !todayLog?.checkInTimestamp) {
       if (todayLog && todayLog.totalMinutes > 0) {
@@ -105,10 +113,7 @@ export const StaffView: React.FC<StaffViewProps> = ({
     }
 
     const updateTimer = () => {
-      const priorMins = todayLog.totalMinutes || 0;
-      const diffMs = Math.max(0, Date.now() - todayLog.checkInTimestamp);
-      const currentSessionMins = Math.floor(diffMs / 60000);
-      const totalMins = priorMins + currentSessionMins;
+      const totalMins = computeShiftMinutes(todayLog, Date.now());
       const hours = Math.floor(totalMins / 60);
       const remMins = totalMins % 60;
       const nextText =
@@ -223,20 +228,56 @@ export const StaffView: React.FC<StaffViewProps> = ({
             >
               <i
                 className={`fa-solid ${
-                  isOfficeReCheckInBlocked ? 'fa-lock' : 'fa-arrow-right-to-bracket'
+                  isAttendanceSaving && !isCheckedIn
+                    ? 'fa-spinner animate-spin'
+                    : isOfficeReCheckInBlocked
+                    ? 'fa-lock'
+                    : 'fa-arrow-right-to-bracket'
                 } text-xs`}
               ></i>{' '}
-              {isOfficeReCheckInBlocked ? 'Boss Permission Needed' : 'Check In'}
+              {isAttendanceSaving && !isCheckedIn
+                ? 'Saving...'
+                : isOfficeReCheckInBlocked
+                ? 'Boss Permission Needed'
+                : 'Check In'}
             </button>
             <button
               onClick={onCheckOut}
-              disabled={!isCheckedIn}
+              disabled={!isCheckedIn || isAttendanceSaving}
               className="btn-pill-checkout px-6 py-2.5 text-xs sm:text-sm flex items-center gap-2"
             >
-              <i className="fa-solid fa-arrow-right-from-bracket text-xs"></i> Check Out
+              <i
+                className={`fa-solid ${
+                  isAttendanceSaving && isCheckedIn ? 'fa-spinner animate-spin' : 'fa-arrow-right-from-bracket'
+                } text-xs`}
+              ></i>{' '}
+              {isAttendanceSaving && isCheckedIn ? 'Saving...' : 'Check Out'}
             </button>
           </div>
         </div>
+
+        {/* Attendance Sync Error Alert — never silently fake Checked In if Supabase upsert failed */}
+        {attendanceError && (
+          <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-semibold flex items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <i className="fa-solid fa-circle-exclamation text-rose-600 mt-0.5 flex-shrink-0"></i>
+              <div className="min-w-0">
+                <div className="font-extrabold text-rose-800">Attendance could not be saved to Supabase</div>
+                <p className="text-[11px] font-medium text-rose-700 mt-0.5 break-words">{attendanceError}</p>
+              </div>
+            </div>
+            {onDismissAttendanceError && (
+              <button
+                type="button"
+                onClick={onDismissAttendanceError}
+                className="w-7 h-7 rounded-full hover:bg-rose-100 text-rose-500 hover:text-rose-800 flex items-center justify-center flex-shrink-0 cursor-pointer"
+                title="Dismiss error"
+              >
+                <i className="fa-solid fa-xmark text-xs"></i>
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Policy & Permission Notice Strip */}
         {isSystemLogoutToday && (
@@ -278,17 +319,26 @@ export const StaffView: React.FC<StaffViewProps> = ({
           <div className="stat-card rounded-2xl p-4 flex flex-col justify-between">
             <span className="text-[10px] uppercase font-bold tracking-wider text-slate-400">CHECKED IN</span>
             <span className="text-base sm:text-lg font-mono font-bold text-slate-800 mt-1">
-              {todayMeta?.sessions && todayMeta.sessions.length > 0
-                ? todayMeta.sessions[0].checkInTime
-                : (todayLog?.checkInTime || '--:--')}
+              {todayLog
+                ? (todayMeta?.sessions && todayMeta.sessions.length > 0
+                    ? todayMeta.sessions[0].checkInTime
+                    : (todayLog.checkInTime || '--:--'))
+                : '--:--'}
             </span>
           </div>
           <div className="stat-card rounded-2xl p-4 flex flex-col justify-between">
             <span className="text-[10px] uppercase font-bold tracking-wider text-slate-400">CHECKED OUT</span>
             <div className="flex items-center gap-2 flex-wrap mt-1">
-              <span className="text-base sm:text-lg font-mono font-bold text-slate-800">
-                {todayLog?.checkOutTime || '--:--'}
-              </span>
+              {isCheckedIn ? (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+                  On duty
+                </span>
+              ) : (
+                <span className="text-base sm:text-lg font-mono font-bold text-slate-800">
+                  {todayLog?.checkOutTime || '--:--'}
+                </span>
+              )}
               {isSystemLogoutToday && (
                 <span className="text-[9px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-rose-50 text-rose-600 border border-rose-200">
                   System Logout

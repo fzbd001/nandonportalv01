@@ -1,12 +1,15 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { AttendanceLog, AttendanceMetaStore, Deliverable, User, WorkLocationStore } from '../types.ts';
 import {
+  computeShiftMinutes,
   findActiveOrTodayLog,
   formatDateEnglish,
   getDayAttendanceMeta,
   getTodayDateString,
-  getWorkLocationForDate
+  getWorkLocationForDate,
+  isAttendanceRowActive
 } from '../utils/storage.ts';
+import { StudioChatPresenceUser } from '../utils/supabase.ts';
 import { WeeklyHeatmapChart } from './WeeklyHeatmapChart.tsx';
 
 interface BossRadarViewProps {
@@ -15,6 +18,9 @@ interface BossRadarViewProps {
   deliverables: Deliverable[];
   workLocations: WorkLocationStore;
   attendanceMeta: AttendanceMetaStore;
+  onlinePresenceUsers?: StudioChatPresenceUser[];
+  attendanceError?: string | null;
+  onDismissAttendanceError?: () => void;
   onToggleReCheckInPermission: (empId: string, allow: boolean) => void;
   onOpenDownloadModal: () => void;
   onOpenAssignModal: () => void;
@@ -29,6 +35,9 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
   deliverables,
   workLocations,
   attendanceMeta,
+  onlinePresenceUsers = [],
+  attendanceError,
+  onDismissAttendanceError,
   onToggleReCheckInPermission,
   onOpenDownloadModal,
   onOpenAssignModal,
@@ -39,6 +48,11 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
   const [justApprovedMap, setJustApprovedMap] = useState<Record<string, boolean>>({});
   const [, setLiveTick] = useState(0);
   const today = getTodayDateString();
+
+  // Presence is ONLY used as a small "app open now" indicator dot — NEVER for duty status
+  const appOpenIds = useMemo(() => {
+    return new Set(onlinePresenceUsers.map((u) => (u.id || '').trim().toLowerCase()));
+  }, [onlinePresenceUsers]);
 
   const handleBossApproveClick = (empId: string) => {
     setJustApprovedMap((prev) => ({ ...prev, [empId]: true }));
@@ -56,41 +70,47 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
   useEffect(() => {
     const timer = window.setInterval(() => {
       setLiveTick((t) => t + 1);
-    }, 30000);
+    }, 15000);
     return () => window.clearInterval(timer);
   }, []);
 
-  const staffList = users.filter(u => !u.isBoss);
+  const staffList = users.filter((u) => !u.isBoss);
 
-  // Stats calculation (unified Studio Timezone + live active lookup across all timezones)
+  // Strict DB-derived stats: Active Now = today's row with is_checked_in = true AND check_out_time = null
   let activeDutyCount = 0;
+  let checkedOutTodayCount = 0;
   let officeSignInCount = 0;
   let homeSignInCount = 0;
 
-  staffList.forEach(s => {
+  staffList.forEach((s) => {
     const log = findActiveOrTodayLog(attendanceLogs, s.id, today);
-    const effectiveDate = log?.date || today;
-    const meta = getDayAttendanceMeta(attendanceMeta, s.id, effectiveDate);
-    const isPresent = Boolean(log && log.isCheckedIn);
-    if (isPresent) activeDutyCount++;
+    const meta = getDayAttendanceMeta(attendanceMeta, s.id, today);
+    const isPresent = Boolean(log && log.date === today && isAttendanceRowActive(log));
+    if (isPresent) {
+      activeDutyCount++;
+    } else if (log && (log.checkOutTime || log.totalMinutes > 0 || log.checkInTime)) {
+      checkedOutTodayCount++;
+    }
     const loc =
-      getWorkLocationForDate(workLocations, s.id, effectiveDate, false) ||
-      (log ? (meta?.sessions?.[0]?.location || getWorkLocationForDate(workLocations, s.id, effectiveDate, true)) : null);
-    if (loc === 'Office') officeSignInCount++;
-    if (loc === 'Home') homeSignInCount++;
+      getWorkLocationForDate(workLocations, s.id, today, false) ||
+      (log ? (meta?.sessions?.[0]?.location || getWorkLocationForDate(workLocations, s.id, today, true)) : null);
+    if (isPresent && loc === 'Office') officeSignInCount++;
+    if (isPresent && loc === 'Home') homeSignInCount++;
   });
 
-  const todayTasks = deliverables.filter(d => d.date === today);
-  const completedTasksCount = todayTasks.filter(d => d.progress >= 100).length;
-  const inProgressTasksCount = todayTasks.filter(d => d.progress < 100).length;
+  const todayTasks = deliverables.filter((d) => d.date === today);
+  const completedTasksCount = todayTasks.filter((d) => d.progress >= 100).length;
+  const inProgressTasksCount = todayTasks.filter((d) => d.progress < 100).length;
 
   // Filtered staff list based on search
-  const filteredStaff = staffList.filter(s => {
+  const filteredStaff = staffList.filter((s) => {
     if (!searchQuery.trim()) return true;
     const q = searchQuery.toLowerCase();
-    return s.name.toLowerCase().includes(q) ||
-           s.role.toLowerCase().includes(q) ||
-           s.id.toLowerCase().includes(q);
+    return (
+      s.name.toLowerCase().includes(q) ||
+      s.role.toLowerCase().includes(q) ||
+      s.id.toLowerCase().includes(q)
+    );
   });
 
   return (
@@ -134,6 +154,28 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
           </div>
         </div>
 
+        {attendanceError && (
+          <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-semibold flex items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <i className="fa-solid fa-circle-exclamation text-rose-600 mt-0.5 flex-shrink-0"></i>
+              <div className="min-w-0">
+                <div className="font-extrabold text-rose-800">Attendance sync error</div>
+                <p className="text-[11px] font-medium text-rose-700 mt-0.5 break-words">{attendanceError}</p>
+              </div>
+            </div>
+            {onDismissAttendanceError && (
+              <button
+                type="button"
+                onClick={onDismissAttendanceError}
+                className="w-7 h-7 rounded-full hover:bg-rose-100 text-rose-500 hover:text-rose-800 flex items-center justify-center flex-shrink-0 cursor-pointer"
+                title="Dismiss"
+              >
+                <i className="fa-solid fa-xmark text-xs"></i>
+              </button>
+            )}
+          </div>
+        )}
+
         {/* 4 Boss Metric Cards */}
         <div className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4 pt-1">
           <div className="stat-card rounded-2xl p-4">
@@ -143,7 +185,7 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
             </div>
           </div>
           <div className="stat-card rounded-2xl p-4">
-            <span className="text-[10px] uppercase font-bold tracking-wider text-slate-400">CURRENTLY ON DUTY</span>
+            <span className="text-[10px] uppercase font-bold tracking-wider text-slate-400">ACTIVE NOW (ON DUTY)</span>
             <div className="text-xl sm:text-2xl font-extrabold text-emerald-600 mt-1">
               {activeDutyCount} Active
             </div>
@@ -170,23 +212,26 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
         </div>
       </section>
 
-      {/* Weekly 7-Day Attendance Heatmap & Trend Chart */}
-      <WeeklyHeatmapChart
-        users={users}
-        attendanceLogs={attendanceLogs}
-        deliverables={deliverables}
-        onInspectUser={onInspectUser}
-      />
-
-      {/* Team Attendance & Live Deliverable Progress Table with SHIFT TIME Column */}
+      {/* Today's Live Attendance & Deliverable Progress Table (Immediately visible at top of Boss Dashboard) */}
       <section className="glass-panel rounded-3xl p-6 sm:p-7 overflow-hidden">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-5">
           <div>
-            <h3 className="text-lg sm:text-xl font-extrabold text-slate-900 tracking-tight">
-              Team Attendance &amp; Live Deliverable Progress
-            </h3>
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <h3 className="text-lg sm:text-xl font-extrabold text-slate-900 tracking-tight">
+                Today&apos;s Attendance &amp; Live Team Radar
+              </h3>
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10.5px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+                {activeDutyCount} On Duty
+              </span>
+              {checkedOutTodayCount > 0 && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10.5px] font-bold bg-slate-100 text-slate-600 border border-slate-200">
+                  {checkedOutTodayCount} Checked Out
+                </span>
+              )}
+            </div>
             <p className="text-xs text-slate-500 font-medium mt-0.5">
-              Real-time check-in logs, check-out status, and task velocity
+              Live check-in &amp; check-out times, total hours worked today, and deliverable progress ({formatDateEnglish(new Date())})
             </p>
           </div>
           {/* Clean Search Pill Bar */}
@@ -209,11 +254,11 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
             <thead>
               <tr className="border-b border-slate-200/80 text-[11px] uppercase tracking-wider font-bold text-slate-400">
                 <th className="py-3.5 px-4 font-bold">CREATIVE</th>
-                <th className="py-3.5 px-4 font-bold text-center">PRESENCE STATUS</th>
+                <th className="py-3.5 px-4 font-bold text-center">DUTY STATUS</th>
                 <th className="py-3.5 px-4 font-bold text-center">WORK LOCATION</th>
                 <th className="py-3.5 px-4 font-bold text-center">CHECK IN</th>
                 <th className="py-3.5 px-4 font-bold text-center">CHECK OUT</th>
-                <th className="py-3.5 px-4 font-bold text-center">SHIFT TIME</th>
+                <th className="py-3.5 px-4 font-bold text-center">TOTAL HOURS</th>
                 <th className="py-3.5 px-4 font-bold w-48">WORK VELOCITY</th>
                 <th className="py-3.5 px-4 font-bold text-right">ACTIONS</th>
               </tr>
@@ -227,22 +272,24 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
                 </tr>
               ) : (
                 filteredStaff.map((staff) => {
+                  const staffNormId = (staff.id || '').trim().toLowerCase();
                   const log = findActiveOrTodayLog(attendanceLogs, staff.id, today);
-                  const effectiveDate = log?.date || today;
-                  const isPresent = Boolean(log?.isCheckedIn);
-                  const dayMeta = getDayAttendanceMeta(attendanceMeta, staff.id, effectiveDate);
+                  // Duty status derived strictly from attendance_logs (today's row with is_checked_in = true && check_out_time = null)
+                  const isPresent = Boolean(log && log.date === today && isAttendanceRowActive(log));
+                  // Presence is ONLY a subtle "app open now" dot
+                  const isAppOpenNow = appOpenIds.has(staffNormId);
+
+                  const dayMeta = getDayAttendanceMeta(attendanceMeta, staff.id, today);
                   const latestSessionLoc =
                     dayMeta?.sessions && dayMeta.sessions.length > 0
                       ? dayMeta.sessions[dayMeta.sessions.length - 1].location
                       : null;
                   const todayLoc =
-                    getWorkLocationForDate(workLocations, staff.id, effectiveDate, false) ||
-                    (log ? (latestSessionLoc || getWorkLocationForDate(workLocations, staff.id, effectiveDate, true)) : null);
+                    getWorkLocationForDate(workLocations, staff.id, today, false) ||
+                    (log ? (latestSessionLoc || getWorkLocationForDate(workLocations, staff.id, today, true)) : null);
                   const latestRecord = workLocations.latestByEmp?.[staff.id];
                   const loginTimeToday =
-                    latestRecord && (latestRecord.date === today || latestRecord.date === effectiveDate)
-                      ? latestRecord.loginTime
-                      : null;
+                    latestRecord && latestRecord.date === today ? latestRecord.loginTime : null;
 
                   const hasCheckedOutToday = Boolean(
                     log &&
@@ -253,44 +300,40 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
                       (dayMeta?.sessions?.length ?? 0) > 0 ||
                       dayMeta?.systemLogout)
                   );
-                  const isSystemLogout = Boolean(dayMeta?.systemLogout && !isPresent);
+                  const isSystemLogout = Boolean(dayMeta?.systemLogout && !isPresent && hasCheckedOutToday);
                   const isReCheckInAllowed = Boolean(dayMeta?.reCheckInAllowed);
-                  // Show Boss Approve ONLY for "From Office" employees who checked out (or got System Logout) before finishing their shift
+                  // Show Boss Approve ONLY for "From Office" employees who checked out (or got System Logout)
                   const isOfficeToday = todayLoc === 'Office' || (todayLoc !== 'Home' && hasCheckedOutToday);
-                  const canBossApprove = Boolean(
-                    !isPresent && hasCheckedOutToday && isOfficeToday
-                  );
-                  const sessionCount = dayMeta?.sessions?.length || 0;
+                  const canBossApprove = Boolean(!isPresent && hasCheckedOutToday && isOfficeToday);
+                  const sessionCount = log ? (dayMeta?.sessions?.length || 0) : 0;
 
-                  const checkIn =
-                    dayMeta?.sessions && dayMeta.sessions.length > 0
-                      ? dayMeta.sessions[0].checkInTime
-                      : (log?.checkInTime || '--:--');
-                  const checkOut = log?.checkOutTime || '--:--';
+                  const checkIn = log
+                    ? (dayMeta?.sessions && dayMeta.sessions.length > 0
+                        ? dayMeta.sessions[0].checkInTime
+                        : (log.checkInTime || '--:--'))
+                    : '--:--';
 
+                  const totalMinsToday = log ? computeShiftMinutes(log, Date.now()) : 0;
                   let shiftTimeText = '--';
-                  if (isPresent && log?.checkInTimestamp) {
-                    const priorMins = log.totalMinutes || 0;
-                    const diffMs = Math.max(0, Date.now() - log.checkInTimestamp);
-                    const mins = priorMins + Math.floor(diffMs / 60000);
-                    const hrs = Math.floor(mins / 60);
-                    const remM = mins % 60;
-                    shiftTimeText = hrs > 0 ? `${hrs}h ${String(remM).padStart(2, '0')}m live` : `${remM}m live`;
-                  } else if (log && log.totalMinutes > 0) {
-                    const hrs = Math.floor(log.totalMinutes / 60);
-                    const remM = log.totalMinutes % 60;
+                  if (isPresent) {
+                    const hrs = Math.floor(totalMinsToday / 60);
+                    const remM = totalMinsToday % 60;
+                    shiftTimeText = hrs > 0 ? `${hrs}h ${String(remM).padStart(2, '0')}m` : `${remM}m`;
+                  } else if (log && totalMinsToday > 0) {
+                    const hrs = Math.floor(totalMinsToday / 60);
+                    const remM = totalMinsToday % 60;
                     shiftTimeText = hrs > 0 ? `${hrs}h ${String(remM).padStart(2, '0')}m` : `${remM}m`;
                   }
 
-                  const staffNormId = (staff.id || '').trim().toLowerCase();
                   const staffTasks = deliverables.filter(
-                    (d) => (d.empId || '').trim().toLowerCase() === staffNormId
+                    (d) => (d.empId || '').trim().toLowerCase() === staffNormId && d.date === today
                   );
-                  const compTasks = staffTasks.filter(d => d.progress >= 100).length;
+                  const compTasks = staffTasks.filter((d) => d.progress >= 100).length;
                   const totalTasks = staffTasks.length;
-                  const avgVelocity = totalTasks > 0
-                    ? Math.round(staffTasks.reduce((acc, t) => acc + t.progress, 0) / totalTasks)
-                    : 0;
+                  const avgVelocity =
+                    totalTasks > 0
+                      ? Math.round(staffTasks.reduce((acc, t) => acc + t.progress, 0) / totalTasks)
+                      : 0;
 
                   const isJustApproved = Boolean(justApprovedMap[staff.id]);
 
@@ -303,11 +346,21 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
                     >
                       <td className="py-3.5 px-4">
                         <div className="flex items-center gap-3">
-                          <div className="w-9 h-9 rounded-full bg-slate-900 text-white font-bold flex items-center justify-center text-xs shadow-sm flex-shrink-0">
-                            {staff.name.charAt(0).toUpperCase()}
+                          <div className="relative flex-shrink-0">
+                            <div className="w-9 h-9 rounded-full bg-slate-900 text-white font-bold flex items-center justify-center text-xs shadow-sm">
+                              {staff.name.charAt(0).toUpperCase()}
+                            </div>
+                            {isAppOpenNow && (
+                              <span
+                                title="App open now"
+                                className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-sky-500 ring-2 ring-white"
+                              ></span>
+                            )}
                           </div>
                           <div>
-                            <div className="font-bold text-slate-900 text-xs sm:text-sm">{staff.name}</div>
+                            <div className="font-bold text-slate-900 text-xs sm:text-sm flex items-center gap-1.5">
+                              <span>{staff.name}</span>
+                            </div>
                             <div className="text-[11px] text-slate-500 font-medium">{staff.role}</div>
                           </div>
                         </div>
@@ -371,23 +424,43 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
                         {checkIn}
                       </td>
                       <td className="py-3.5 px-4 text-center">
-                        <div className="font-mono font-bold text-xs text-slate-700">{checkOut}</div>
-                        {isSystemLogout && (
-                          <span className="inline-block mt-0.5 px-2 py-0.5 rounded-full text-[9px] font-extrabold uppercase bg-rose-50 text-rose-600 border border-rose-200">
-                            System Logout
+                        {isPresent ? (
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+                            On duty
                           </span>
+                        ) : (
+                          <>
+                            <div className="font-mono font-bold text-xs text-slate-700">
+                              {log?.checkOutTime || '--:--'}
+                            </div>
+                            {isSystemLogout && (
+                              <span className="inline-block mt-0.5 px-2 py-0.5 rounded-full text-[9px] font-extrabold uppercase bg-rose-50 text-rose-600 border border-rose-200">
+                                System Logout
+                              </span>
+                            )}
+                          </>
                         )}
                       </td>
                       <td
                         className={`py-3.5 px-4 text-center font-mono font-bold text-xs ${
-                          isPresent ? 'text-rose-600' : 'text-slate-700'
+                          isPresent ? 'text-emerald-700' : 'text-slate-700'
                         }`}
                       >
-                        <div>{shiftTimeText}</div>
+                        <div className="inline-flex items-center gap-1">
+                          <span>{shiftTimeText}</span>
+                          {isPresent && (
+                            <span className="text-[9px] font-sans font-extrabold uppercase text-emerald-600">
+                              live
+                            </span>
+                          )}
+                        </div>
                         {sessionCount > 1 && (
-                          <span className="inline-block mt-0.5 px-2 py-0.5 rounded-full text-[9px] font-sans font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
-                            {sessionCount} sessions
-                          </span>
+                          <div>
+                            <span className="inline-block mt-0.5 px-2 py-0.5 rounded-full text-[9px] font-sans font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                              {sessionCount} sessions
+                            </span>
+                          </div>
                         )}
                       </td>
                       <td className="py-3.5 px-4">
@@ -447,6 +520,14 @@ export const BossRadarView: React.FC<BossRadarViewProps> = ({
           </table>
         </div>
       </section>
+
+      {/* Weekly 7-Day Attendance Heatmap & Trend Chart */}
+      <WeeklyHeatmapChart
+        users={users}
+        attendanceLogs={attendanceLogs}
+        deliverables={deliverables}
+        onInspectUser={onInspectUser}
+      />
     </div>
   );
 };

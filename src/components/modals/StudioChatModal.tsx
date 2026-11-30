@@ -1,6 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AttendanceLog, ChatMessage, User } from '../../types.ts';
-import { findActiveOrTodayLog, getLastNDaysStudioDates, getTodayDateString } from '../../utils/storage.ts';
+import {
+  findActiveOrTodayLog,
+  getLastNDaysStudioDates,
+  getTodayDateString,
+  isAttendanceRowActive
+} from '../../utils/storage.ts';
 import { StudioChatPresenceUser } from '../../utils/supabase.ts';
 
 interface StudioChatModalProps {
@@ -11,7 +16,7 @@ interface StudioChatModalProps {
   onlineUsers: StudioChatPresenceUser[];
   connectionError?: string | null;
   onRefresh?: () => Promise<void> | void;
-  onSendMessage: (text: string) => void;
+  onSendMessage: (text: string) => Promise<boolean> | boolean | void;
   onClose: () => void;
 }
 
@@ -84,13 +89,23 @@ export const StudioChatModal: React.FC<StudioChatModalProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose]);
 
-  const handleSubmit = (e?: React.FormEvent) => {
+  const [isSending, setIsSending] = useState(false);
+
+  const handleSubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const cleaned = draft.trim();
-    if (!cleaned) return;
-    onSendMessage(cleaned);
+    if (!cleaned || isSending) return;
     setDraft('');
-    inputRef.current?.focus();
+    setIsSending(true);
+    try {
+      const ok = await onSendMessage(cleaned);
+      if (ok === false) {
+        setDraft(cleaned);
+      }
+    } finally {
+      setIsSending(false);
+      inputRef.current?.focus();
+    }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -112,8 +127,6 @@ export const StudioChatModal: React.FC<StudioChatModalProps> = ({
 
   const directoryUsers = useMemo(() => {
     const today = getTodayDateString();
-    const nowMs = Date.now();
-    const maxActiveAgeMs = 36 * 60 * 60 * 1000;
     const byNormId = new Map<string, User>();
 
     users.forEach((u) => {
@@ -124,11 +137,7 @@ export const StudioChatModal: React.FC<StudioChatModalProps> = ({
 
     // Include any currently Checked-In staff from attendanceLogs even if users roster hasn't refreshed yet
     attendanceLogs.forEach((log) => {
-      if (!log || !log.empId || !log.isCheckedIn) return;
-      const isRecentActive =
-        log.date === today ||
-        (log.checkInTimestamp > 0 && nowMs - log.checkInTimestamp <= maxActiveAgeMs);
-      if (!isRecentActive) return;
+      if (!log || !log.empId || log.date !== today || !isAttendanceRowActive(log)) return;
       const normId = log.empId.trim().toLowerCase();
       if (!byNormId.has(normId)) {
         byNormId.set(normId, {
@@ -167,7 +176,7 @@ export const StudioChatModal: React.FC<StudioChatModalProps> = ({
     directoryUsers.forEach((u) => {
       const normId = u.id.trim().toLowerCase();
       const log = findActiveOrTodayLog(attendanceLogs, u.id, today);
-      if (log?.isCheckedIn) {
+      if (isAttendanceRowActive(log)) {
         // Every Checked-In (Active) employee is shown Online in Studio Chat
         set.add(normId);
       } else if (
@@ -444,18 +453,18 @@ export const StudioChatModal: React.FC<StudioChatModalProps> = ({
           </div>
 
           {connectionError && (
-            <div className="px-4 sm:px-6 py-2.5 bg-amber-50 border-b border-amber-200/80 flex items-center justify-between gap-3 flex-wrap text-xs text-amber-900">
+            <div className="px-4 sm:px-6 py-2.5 bg-rose-50 border-b border-rose-200/90 flex items-center justify-between gap-3 flex-wrap text-xs text-rose-900">
               <div className="flex items-center gap-2 min-w-0">
-                <i className="fa-solid fa-triangle-exclamation text-amber-600 flex-shrink-0"></i>
-                <span className="font-semibold">
-                  Cloud database temporarily busy ({connectionError}). Click Retry to load latest messages.
+                <i className="fa-solid fa-circle-exclamation text-rose-600 flex-shrink-0"></i>
+                <span className="font-semibold break-words">
+                  Chat sync error: {connectionError}
                 </span>
               </div>
               {onRefresh && (
                 <button
                   type="button"
                   onClick={handleRefreshClick}
-                  className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold flex-shrink-0 cursor-pointer"
+                  className="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold flex-shrink-0 cursor-pointer"
                 >
                   Retry
                 </button>
@@ -618,11 +627,11 @@ export const StudioChatModal: React.FC<StudioChatModalProps> = ({
               />
               <button
                 type="submit"
-                disabled={!draft.trim()}
+                disabled={!draft.trim() || isSending}
                 className="h-9 px-4 rounded-xl bg-gradient-to-r from-rose-500 to-rose-600 hover:from-rose-600 hover:to-rose-700 disabled:from-slate-200 disabled:to-slate-200 disabled:text-slate-400 disabled:shadow-none disabled:cursor-not-allowed text-white font-bold text-xs tracking-wide shadow-sm shadow-rose-500/20 transition-all flex items-center gap-1.5 flex-shrink-0 cursor-pointer whitespace-nowrap"
               >
-                <i className="fa-solid fa-paper-plane text-[11px]"></i>
-                <span>Send</span>
+                <i className={`fa-solid ${isSending ? 'fa-spinner animate-spin' : 'fa-paper-plane'} text-[11px]`}></i>
+                <span>{isSending ? 'Sending' : 'Send'}</span>
               </button>
             </div>
             <div className="flex items-center justify-between mt-1.5 px-1 text-[10.5px] text-slate-400 font-medium">

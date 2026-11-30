@@ -342,35 +342,90 @@ export function getLastNDaysStudioDates(count: number, baseDate = new Date()): S
   });
 }
 
+export function generateUuidV4(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+export function getCanonicalAttendanceId(empId: string, date: string): string {
+  return `att-${(empId || '').trim()}-${date}`;
+}
+
 /**
- * Finds an employee's currently active live shift (within the last 36 hours, even across midnight
- * or legacy local-timezone records), or falls back to today's Studio Date attendance log.
+ * Strict duty-active check matching database rule:
+ * is_checked_in = true AND check_out_time is null/empty.
+ */
+export function isAttendanceRowActive(log: AttendanceLog | null | undefined): boolean {
+  if (!log) return false;
+  return Boolean(log.isCheckedIn) && (!log.checkOutTime || log.checkOutTime.trim() === '');
+}
+
+/**
+ * Computes total worked minutes for a row:
+ * - While open (is_checked_in = true && check_out_time = null): prior totalMinutes + elapsed from check_in_timestamp to now
+ * - When closed: exact totalMinutes stored on the row (computed from check_in_timestamp to check_out_timestamp)
+ */
+export function computeShiftMinutes(log: AttendanceLog | null | undefined, nowMs = Date.now()): number {
+  if (!log) return 0;
+  if (isAttendanceRowActive(log) && log.checkInTimestamp > 0) {
+    const elapsedMins = Math.max(0, Math.floor((nowMs - log.checkInTimestamp) / 60000));
+    return (Number(log.totalMinutes) || 0) + elapsedMins;
+  }
+  return Math.max(0, Number(log.totalMinutes) || 0);
+}
+
+/**
+ * Finds an employee's canonical row for today's Studio Date (BDT):
+ * 1) Today's open row (is_checked_in = true AND check_out_time = null) — latest check_in_timestamp first
+ * 2) Otherwise today's most recent row (even if checked out)
  */
 export function findActiveOrTodayLog(
   attendanceLogs: AttendanceLog[],
   empId: string,
   todayStr: string = getTodayDateString()
 ): AttendanceLog | undefined {
-  const nowMs = Date.now();
-  const maxActiveAgeMs = 36 * 60 * 60 * 1000;
   const targetEmp = (empId || '').trim().toLowerCase();
+  const todayRows = attendanceLogs
+    .filter((a) => (a.empId || '').trim().toLowerCase() === targetEmp && a.date === todayStr)
+    .sort((a, b) => (Number(b.checkInTimestamp) || 0) - (Number(a.checkInTimestamp) || 0));
 
-  const activeLogs = attendanceLogs
-    .filter((a) => {
-      if ((a.empId || '').trim().toLowerCase() !== targetEmp || !a.isCheckedIn) return false;
-      if (a.date === todayStr) return true;
-      if (a.checkInTimestamp && nowMs - a.checkInTimestamp <= maxActiveAgeMs) return true;
-      return false;
-    })
-    .sort((a, b) => (b.checkInTimestamp || 0) - (a.checkInTimestamp || 0));
+  if (todayRows.length === 0) return undefined;
 
-  if (activeLogs.length > 0) {
-    return activeLogs[0];
+  const openRow = todayRows.find((a) => isAttendanceRowActive(a));
+  return openRow || todayRows[0];
+}
+
+/**
+ * Consolidates historical attendance rows to 1 canonical row per (empId, date)
+ * so legacy fragmented rows never clutter 5-day logs or reports.
+ */
+export function dedupeAttendanceByEmpDate(attendanceLogs: AttendanceLog[]): AttendanceLog[] {
+  const byKey = new Map<string, AttendanceLog>();
+  for (const log of attendanceLogs) {
+    if (!log || !log.empId || !log.date) continue;
+    const key = `${log.empId.trim().toLowerCase()}__${log.date}`;
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, log);
+      continue;
+    }
+    const logOpen = isAttendanceRowActive(log);
+    const existingOpen = isAttendanceRowActive(existing);
+    if (logOpen && !existingOpen) {
+      byKey.set(key, log);
+    } else if (logOpen === existingOpen) {
+      if ((Number(log.checkInTimestamp) || 0) >= (Number(existing.checkInTimestamp) || 0)) {
+        byKey.set(key, log);
+      }
+    }
   }
-
-  return attendanceLogs.find(
-    (a) => (a.empId || '').trim().toLowerCase() === targetEmp && a.date === todayStr
-  );
+  return Array.from(byKey.values());
 }
 
 export function generateInitialAttendance(): AttendanceLog[] {

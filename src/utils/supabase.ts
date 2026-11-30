@@ -9,7 +9,14 @@ import {
   WorkLocation,
   WorkLocationStore
 } from '../types.ts';
-import { mergeChatMessages } from './storage.ts';
+import {
+  formatDateEnglish,
+  formatTime12h,
+  generateUuidV4,
+  getTodayDateString,
+  mergeChatMessages,
+  safeSetStorage
+} from './storage.ts';
 
 export const SUPABASE_URL =
   (typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_URL) ||
@@ -32,12 +39,14 @@ const lastTableErrors: Record<string, string | null> = {
   users: null,
   attendance_logs: null,
   deliverables: null,
-  studio_settings: null
+  studio_settings: null,
+  chat_messages: null
 };
 
 export function getLastSupabaseSyncError(): string | null {
   return (
     lastTableErrors.attendance_logs ||
+    lastTableErrors.chat_messages ||
     lastTableErrors.studio_settings ||
     lastTableErrors.deliverables ||
     lastTableErrors.users ||
@@ -158,6 +167,21 @@ export async function deleteUserFromSupabase(userId: string, maxAttempts = 3): P
   return false;
 }
 
+export function mapAttendanceRow(item: any): AttendanceLog {
+  return {
+    id: String(item.id),
+    empId: String(item.emp_id || ''),
+    staffName: String(item.staff_name || ''),
+    date: String(item.date || ''),
+    dateFormatted: item.date_formatted || '',
+    checkInTime: item.check_in_time ?? null,
+    checkInTimestamp: Number(item.check_in_timestamp) || 0,
+    checkOutTime: item.check_out_time ?? null,
+    isCheckedIn: Boolean(item.is_checked_in),
+    totalMinutes: Number(item.total_minutes) || 0
+  };
+}
+
 /**
  * Fetch attendance logs from Supabase with fallback
  */
@@ -176,29 +200,21 @@ export async function fetchAttendanceFromSupabase(): Promise<AttendanceLog[] | n
     }
     if (error || !data) {
       lastTableErrors.attendance_logs = error?.message || 'Failed to read attendance_logs';
+      console.warn('[NANDAN Supabase] fetchAttendance failed:', lastTableErrors.attendance_logs);
       return null;
     }
     lastTableErrors.attendance_logs = null;
-    return data.map((item: any) => ({
-      id: item.id,
-      empId: item.emp_id,
-      staffName: item.staff_name,
-      date: item.date,
-      dateFormatted: item.date_formatted,
-      checkInTime: item.check_in_time,
-      checkInTimestamp: Number(item.check_in_timestamp) || 0,
-      checkOutTime: item.check_out_time,
-      isCheckedIn: Boolean(item.is_checked_in),
-      totalMinutes: Number(item.total_minutes) || 0
-    }));
+    return data.map(mapAttendanceRow);
   } catch (err: unknown) {
     lastTableErrors.attendance_logs = err instanceof Error ? err.message : String(err);
+    console.warn('[NANDAN Supabase] fetchAttendance exception:', lastTableErrors.attendance_logs);
     return null;
   }
 }
 
 /**
- * Lightweight single-employee attendance lookup for a specific date (used by Boss Approve & locked-screen auto-check)
+ * Lightweight single-employee attendance lookup for a specific date
+ * (used on check-in to reuse today's open row, on Boss Approve, and on locked-screen auto-check)
  */
 export async function fetchEmployeeDateAttendanceFromSupabase(
   empId: string,
@@ -208,29 +224,20 @@ export async function fetchEmployeeDateAttendanceFromSupabase(
     const { data, error } = await supabase
       .from('attendance_logs')
       .select('*')
-      .eq('emp_id', empId)
+      .ilike('emp_id', empId.trim())
       .eq('date', date)
       .order('check_in_timestamp', { ascending: false })
-      .limit(10);
+      .limit(20);
     if (error || !data) {
       lastTableErrors.attendance_logs = error?.message || 'Failed to read employee attendance';
+      console.warn('[NANDAN Supabase] fetchEmployeeDateAttendance failed:', lastTableErrors.attendance_logs);
       return null;
     }
     lastTableErrors.attendance_logs = null;
-    return data.map((item: any) => ({
-      id: item.id,
-      empId: item.emp_id,
-      staffName: item.staff_name,
-      date: item.date,
-      dateFormatted: item.date_formatted,
-      checkInTime: item.check_in_time,
-      checkInTimestamp: Number(item.check_in_timestamp) || 0,
-      checkOutTime: item.check_out_time,
-      isCheckedIn: Boolean(item.is_checked_in),
-      totalMinutes: Number(item.total_minutes) || 0
-    }));
+    return data.map(mapAttendanceRow);
   } catch (err: unknown) {
     lastTableErrors.attendance_logs = err instanceof Error ? err.message : String(err);
+    console.warn('[NANDAN Supabase] fetchEmployeeDateAttendance exception:', lastTableErrors.attendance_logs);
     return null;
   }
 }
@@ -241,7 +248,8 @@ export interface SupabaseWriteResult {
 }
 
 /**
- * Upsert attendance log in Supabase with automatic retry so Check-In/Check-Out is never silently dropped
+ * Upsert attendance log in Supabase with conflict handling, update/insert fallback & automatic retry.
+ * Never swallows errors — returns { ok: false, error } so UI can display failures instead of faking check-in.
  */
 export async function upsertAttendanceInSupabase(
   log: AttendanceLog,
@@ -263,20 +271,53 @@ export async function upsertAttendanceInSupabase(
   let lastError = 'Unknown database error';
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      const { error } = await supabase.from('attendance_logs').upsert(payload);
+      const { error } = await supabase
+        .from('attendance_logs')
+        .upsert(payload, { onConflict: 'id' });
       if (!error) {
         lastTableErrors.attendance_logs = null;
         return { ok: true };
       }
       lastError = error.message || error.code || lastError;
+
+      // Fallback if table lacks PRIMARY KEY / UNIQUE constraint on id
+      const { data: updatedRows, error: updateErr } = await supabase
+        .from('attendance_logs')
+        .update({
+          emp_id: payload.emp_id,
+          staff_name: payload.staff_name,
+          date: payload.date,
+          date_formatted: payload.date_formatted,
+          check_in_time: payload.check_in_time,
+          check_in_timestamp: payload.check_in_timestamp,
+          check_out_time: payload.check_out_time,
+          is_checked_in: payload.is_checked_in,
+          total_minutes: payload.total_minutes
+        })
+        .eq('id', payload.id)
+        .select('id');
+
+      if (!updateErr && Array.isArray(updatedRows) && updatedRows.length > 0) {
+        lastTableErrors.attendance_logs = null;
+        return { ok: true };
+      }
+
+      const { error: insertErr } = await supabase.from('attendance_logs').insert(payload);
+      if (!insertErr) {
+        lastTableErrors.attendance_logs = null;
+        return { ok: true };
+      }
+
+      lastError = insertErr.message || updateErr?.message || lastError;
     } catch (err: unknown) {
       lastError = err instanceof Error ? err.message : String(err);
     }
     if (attempt < maxAttempts) {
-      await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
+      await new Promise((resolve) => setTimeout(resolve, 850 * attempt));
     }
   }
   lastTableErrors.attendance_logs = lastError;
+  console.warn(`[NANDAN Supabase] upsert attendance_logs("${log.id}") failed:`, lastError);
   return { ok: false, error: lastError };
 }
 
@@ -786,105 +827,232 @@ export async function updateDayAttendanceMetaInSupabase(
   return finalNext || fallbackStore || { byKey: {} };
 }
 
-const STUDIO_CHAT_SETTINGS_KEY = 'studio_chat_messages_v1';
+const LEGACY_STUDIO_CHAT_SETTINGS_KEY = 'studio_chat_messages_v1';
+const CHAT_MIGRATION_FLAG_KEY = 'nandan_chat_table_migrated_v1';
+let hasAttemptedLegacyChatMigration = false;
 
-/**
- * Fetch Studio Chat group message history from Supabase studio_settings with retry
- */
-export async function fetchChatMessagesFromSupabase(maxAttempts = 2): Promise<ChatMessage[] | null> {
-  try {
-    const res = await readStudioSettingRow(STUDIO_CHAT_SETTINGS_KEY, maxAttempts);
-    if (!res.ok) return null;
-    if (!res.value) return [];
-    const parsed = JSON.parse(res.value);
-    if (Array.isArray(parsed)) {
-      return mergeChatMessages([], parsed);
-    }
-    return null;
-  } catch {
-    return null;
-  }
+export function mapChatMessageRow(row: any): ChatMessage {
+  const parsedDate = row?.created_at ? new Date(row.created_at) : new Date();
+  const validDate = Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate;
+  return {
+    id: String(row.id),
+    senderId: String(row.sender_id || ''),
+    senderName: String(row.sender_name || row.sender_id || 'Team Member'),
+    senderRole: String(row.sender_role || ''),
+    isBoss: Boolean(row.is_boss),
+    text: String(row.text || ''),
+    time: formatTime12h(validDate),
+    date: getTodayDateString(validDate),
+    dateLabel: formatDateEnglish(validDate),
+    createdAt: validDate.getTime()
+  };
 }
 
-export interface ChatSaveResult {
+export interface ChatFetchResult {
+  ok: boolean;
   messages: ChatMessage[];
-  saved: boolean;
+  error?: string;
+}
+
+export interface ChatInsertResult {
+  ok: boolean;
+  message?: ChatMessage;
   error?: string;
 }
 
 /**
- * Fetch-merge-upsert one or more Studio Chat messages in Supabase (lossless merge of remote + local + incoming)
+ * One-time helper: if public.chat_messages is empty, migrates any legacy JSON blob messages
+ * from studio_settings (studio_chat_messages_v1) into public.chat_messages once.
  */
-export async function appendChatMessageInSupabase(
-  newMessages: ChatMessage | ChatMessage[],
-  fallbackMessages: ChatMessage[] = [],
-  maxAttempts = 3
-): Promise<ChatSaveResult> {
-  const incomingList = Array.isArray(newMessages) ? newMessages : [newMessages];
-  let lastError = 'Unknown chat sync error';
+async function migrateLegacyChatBlobIfNeeded(): Promise<ChatMessage[] | null> {
+  if (hasAttemptedLegacyChatMigration) return null;
+  hasAttemptedLegacyChatMigration = true;
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage.getItem(CHAT_MIGRATION_FLAG_KEY) === '1') {
+      return null;
+    }
+  } catch {
+    // ignore storage read error
+  }
 
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    let remote: ChatMessage[] = [];
-    const readRes = await readStudioSettingRow(STUDIO_CHAT_SETTINGS_KEY, 1);
-
-    if (readRes.ok && readRes.value) {
-      try {
-        const parsed = JSON.parse(readRes.value);
-        if (Array.isArray(parsed)) {
-          remote = mergeChatMessages([], parsed);
-        }
-      } catch {
-        // ignore malformed json
-      }
+  try {
+    const legacy = await readStudioSettingRow(LEGACY_STUDIO_CHAT_SETTINGS_KEY, 1);
+    if (!legacy.ok || !legacy.value) {
+      safeSetStorage(CHAT_MIGRATION_FLAG_KEY, '1');
+      return null;
+    }
+    const parsed = JSON.parse(legacy.value);
+    if (!Array.isArray(parsed) || parsed.length === 0) {
+      safeSetStorage(CHAT_MIGRATION_FLAG_KEY, '1');
+      return null;
     }
 
-    if (readRes.ok) {
-      // Lossless merge: combine remote DB history + local cache (including live WebSocket broadcasts) + new messages
-      const merged = mergeChatMessages(mergeChatMessages(remote, fallbackMessages), incomingList);
-      const writeRes = await writeStudioSettingRow(
-        STUDIO_CHAT_SETTINGS_KEY,
-        JSON.stringify(merged),
-        1
-      );
-      if (writeRes.ok) {
-        return { messages: merged, saved: true };
+    const rowsToInsert = parsed
+      .filter((m: any) => m && typeof m.text === 'string' && m.text.trim() && typeof m.senderId === 'string' && m.senderId.trim())
+      .slice(-250)
+      .map((m: any) => {
+        const ts = Number(m.createdAt);
+        const createdAtIso = Number.isFinite(ts) && ts > 0 ? new Date(ts).toISOString() : new Date().toISOString();
+        return {
+          id: generateUuidV4(),
+          sender_id: String(m.senderId),
+          sender_name: String(m.senderName || m.senderId),
+          sender_role: String(m.senderRole || ''),
+          is_boss: Boolean(m.isBoss),
+          text: String(m.text),
+          created_at: createdAtIso
+        };
+      });
+
+    if (rowsToInsert.length === 0) {
+      safeSetStorage(CHAT_MIGRATION_FLAG_KEY, '1');
+      return null;
+    }
+
+    const { data, error } = await supabase
+      .from('chat_messages')
+      .insert(rowsToInsert)
+      .select('id, sender_id, sender_name, sender_role, is_boss, text, created_at');
+
+    if (!error && Array.isArray(data)) {
+      safeSetStorage(CHAT_MIGRATION_FLAG_KEY, '1');
+      return mergeChatMessages([], data.map(mapChatMessageRow));
+    }
+  } catch (err: unknown) {
+    console.warn('[NANDAN Supabase] legacy chat blob migration skipped:', err instanceof Error ? err.message : String(err));
+  }
+  return null;
+}
+
+/**
+ * Fetch recent Studio Chat messages directly from the public.chat_messages table (last 250, ordered chronologically).
+ * Never swallows errors — returns { ok: false, messages: [], error } on failure.
+ */
+export async function fetchChatMessagesFromSupabase(
+  limit = 250,
+  maxAttempts = 3
+): Promise<ChatFetchResult> {
+  let lastError = 'Unknown chat read error';
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const { data, error } = await supabase
+        .from('chat_messages')
+        .select('id, sender_id, sender_name, sender_role, is_boss, text, created_at')
+        .order('created_at', { ascending: false })
+        .limit(limit);
+
+      if (!error && Array.isArray(data)) {
+        lastTableErrors.chat_messages = null;
+        if (data.length === 0) {
+          const migrated = await migrateLegacyChatBlobIfNeeded();
+          if (migrated && migrated.length > 0) {
+            return { ok: true, messages: migrated };
+          }
+          return { ok: true, messages: [] };
+        }
+        const chronological = [...data].reverse().map(mapChatMessageRow);
+        return { ok: true, messages: chronological };
       }
-      lastError = writeRes.error || 'Write failed';
-    } else {
-      lastError = readRes.error || 'Read failed';
+
+      lastError = error?.message || error?.code || lastError;
+    } catch (err: unknown) {
+      lastError = err instanceof Error ? err.message : String(err);
     }
 
     if (attempt < maxAttempts) {
-      await new Promise((resolve) => setTimeout(resolve, 850 * attempt));
+      await new Promise((resolve) => setTimeout(resolve, 600 * attempt));
     }
   }
 
-  return {
-    messages: mergeChatMessages(fallbackMessages, incomingList),
-    saved: false,
-    error: lastError
+  lastTableErrors.chat_messages = lastError;
+  console.warn('[NANDAN Supabase] fetch chat_messages failed:', lastError);
+  return { ok: false, messages: [], error: lastError };
+}
+
+/**
+ * Insert ONE chat message row into public.chat_messages (no read-modify-write, no JSON blob).
+ * Never swallows errors — returns { ok: false, error } so UI can show exact failure.
+ */
+export async function insertChatMessageInSupabase(
+  msg: {
+    id: string;
+    senderId: string;
+    senderName: string;
+    senderRole: string;
+    isBoss: boolean;
+    text: string;
+  },
+  maxAttempts = 3
+): Promise<ChatInsertResult> {
+  const payload = {
+    id: msg.id,
+    sender_id: msg.senderId,
+    sender_name: msg.senderName,
+    sender_role: msg.senderRole,
+    is_boss: Boolean(msg.isBoss),
+    text: msg.text
   };
+
+  let lastError = 'Unknown chat send error';
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const { data, error } = await supabase
+        .from('chat_messages')
+        .insert(payload)
+        .select('id, sender_id, sender_name, sender_role, is_boss, text, created_at')
+        .single();
+
+      if (!error && data) {
+        lastTableErrors.chat_messages = null;
+        return { ok: true, message: mapChatMessageRow(data) };
+      }
+
+      // Duplicate PK (23505) means an earlier attempt already persisted this exact UUID row
+      if (error?.code === '23505') {
+        lastTableErrors.chat_messages = null;
+        return {
+          ok: true,
+          message: mapChatMessageRow({
+            ...payload,
+            created_at: new Date().toISOString()
+          })
+        };
+      }
+
+      lastError = error?.message || error?.code || lastError;
+    } catch (err: unknown) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+
+    if (attempt < maxAttempts) {
+      await new Promise((resolve) => setTimeout(resolve, 650 * attempt));
+    }
+  }
+
+  lastTableErrors.chat_messages = lastError;
+  console.warn('[NANDAN Supabase] insert chat_messages failed:', lastError);
+  return { ok: false, error: lastError };
 }
 
 export interface BundledStudioSettings {
   announcement: string | null;
   workLocations: WorkLocationStore | null;
   attendanceMeta: AttendanceMetaStore | null;
-  chatMessages: ChatMessage[] | null;
   logo?: string | null;
 }
 
 /**
- * Fetch lightweight operational settings (announcement, work locations, attendance meta, Studio Chat)
- * in ONE single DB query — never bundles bulky base64 studio_logo so chat & attendance stay fast.
+ * Fetch lightweight operational settings (announcement, work locations, attendance meta)
+ * in ONE single DB query — never bundles bulky studio_logo or chat history.
  */
 export async function fetchBundledStudioSettingsFromSupabase(): Promise<BundledStudioSettings | null> {
   try {
     const keys = [
       'studio_announcement',
       'work_locations_v1',
-      'attendance_meta_v1',
-      STUDIO_CHAT_SETTINGS_KEY
+      'attendance_meta_v1'
     ];
     let { data, error } = await supabase
       .from('studio_settings')
@@ -945,24 +1113,10 @@ export async function fetchBundledStudioSettingsFromSupabase(): Promise<BundledS
       }
     }
 
-    let chatMessages: ChatMessage[] | null = null;
-    const rawChat = map.get(STUDIO_CHAT_SETTINGS_KEY);
-    if (rawChat) {
-      try {
-        const parsed = JSON.parse(rawChat);
-        if (Array.isArray(parsed)) {
-          chatMessages = mergeChatMessages([], parsed);
-        }
-      } catch {
-        // ignore malformed json
-      }
-    }
-
     return {
       announcement: map.get('studio_announcement') ?? null,
       workLocations,
-      attendanceMeta,
-      chatMessages
+      attendanceMeta
     };
   } catch (err: unknown) {
     lastTableErrors.studio_settings = err instanceof Error ? err.message : String(err);
@@ -993,6 +1147,12 @@ export interface StudioAttendanceBroadcastPayload {
   };
 }
 
+export interface StudioAttendanceDbChangeEvent {
+  action: 'upsert' | 'delete';
+  log?: AttendanceLog;
+  logId?: string;
+}
+
 export interface StudioWorkLocationBroadcastPayload {
   empId: string;
   date: string;
@@ -1007,13 +1167,18 @@ export interface StudioDeliverableBroadcastPayload {
 }
 
 /**
- * Subscribe to the live Studio Realtime WebSocket channel (Chat + Attendance + Deliverables + Announcement + Presence)
+ * Subscribe to the live Studio Realtime WebSocket channel:
+ * - postgres_changes on public.attendance_logs (INSERT + UPDATE + DELETE)
+ * - postgres_changes on public.chat_messages (INSERT)
+ * - postgres_changes on public.deliverables (*)
+ * - postgres_changes on public.studio_settings (studio_announcement)
+ * - Fast broadcast hints + Presence ("app open now" indicator only)
  */
 export function subscribeToStudioChatChannel(
   currentUser: StudioChatPresenceUser,
   onIncomingMessage: (msg: ChatMessage) => void,
-  _onRemoteHistoryUpdate: (messages: ChatMessage[]) => void,
   onOnlineUsersChange: (users: StudioChatPresenceUser[]) => void,
+  onAttendanceDbChange?: (event: StudioAttendanceDbChangeEvent) => void,
   onAttendanceBroadcast?: (payload: StudioAttendanceBroadcastPayload) => void,
   onWorkLocationBroadcast?: (payload: StudioWorkLocationBroadcastPayload) => void,
   onSubscribed?: () => void,
@@ -1028,11 +1193,50 @@ export function subscribeToStudioChatChannel(
   });
 
   channel
+    .on(
+      'postgres_changes',
+      {
+        event: 'INSERT',
+        schema: 'public',
+        table: 'chat_messages'
+      },
+      (change: any) => {
+        const row = change?.new;
+        if (row && typeof row.id === 'string' && typeof row.text === 'string') {
+          onIncomingMessage(mapChatMessageRow(row));
+        }
+      }
+    )
     .on('broadcast', { event: 'chat:message' }, ({ payload }) => {
       if (payload && typeof payload === 'object' && typeof payload.id === 'string') {
         onIncomingMessage(payload as ChatMessage);
       }
     })
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'attendance_logs'
+      },
+      (change: any) => {
+        if (!onAttendanceDbChange) return;
+        if (change?.eventType === 'DELETE') {
+          const oldId = change?.old?.id;
+          if (typeof oldId === 'string') {
+            onAttendanceDbChange({ action: 'delete', logId: oldId });
+          }
+          return;
+        }
+        const row = change?.new;
+        if (row && typeof row.id === 'string' && typeof row.emp_id === 'string') {
+          onAttendanceDbChange({
+            action: 'upsert',
+            log: mapAttendanceRow(row)
+          });
+        }
+      }
+    )
     .on('broadcast', { event: 'studio:attendance' }, ({ payload }) => {
       if (
         onAttendanceBroadcast &&

@@ -13,7 +13,14 @@ import {
   Cell
 } from 'recharts';
 import { AttendanceLog, Deliverable, User } from '../types.ts';
-import { findActiveOrTodayLog, getLastNDaysStudioDates, getTodayDateString } from '../utils/storage.ts';
+import {
+  computeShiftMinutes,
+  dedupeAttendanceByEmpDate,
+  findActiveOrTodayLog,
+  getLastNDaysStudioDates,
+  getTodayDateString,
+  isAttendanceRowActive
+} from '../utils/storage.ts';
 
 interface WeeklyHeatmapChartProps {
   users: User[];
@@ -59,6 +66,8 @@ export const WeeklyHeatmapChart: React.FC<WeeklyHeatmapChartProps> = ({
   // Generate last 7 days window anchored strictly to Studio Timezone (Asia/Dhaka)
   const last7Days = getLastNDaysStudioDates(7, now);
 
+  const canonicalLogs = dedupeAttendanceByEmpDate(attendanceLogs);
+
   // Calculate staff matrix data & daily aggregates
   const dailyChartData = last7Days.map((day) => {
     let dayTotalMinutes = 0;
@@ -66,21 +75,16 @@ export const WeeklyHeatmapChart: React.FC<WeeklyHeatmapChartProps> = ({
     const memberHours: Record<string, number> = {};
 
     staffList.forEach((staff) => {
+      const staffNorm = (staff.id || '').trim().toLowerCase();
       const log = day.isToday
-        ? findActiveOrTodayLog(attendanceLogs, staff.id, todayStr)
-        : attendanceLogs.find((a) => a.empId === staff.id && a.date === day.dateStr);
-      let mins = 0;
+        ? findActiveOrTodayLog(canonicalLogs, staff.id, todayStr)
+        : canonicalLogs.find(
+            (a) => (a.empId || '').trim().toLowerCase() === staffNorm && a.date === day.dateStr
+          );
+      const isRowActiveToday = Boolean(day.isToday && isAttendanceRowActive(log));
+      const mins = log ? computeShiftMinutes(log, now.getTime()) : 0;
 
-      if (log) {
-        if (day.isToday && log.isCheckedIn) {
-          const startMs = log.checkInTimestamp || now.getTime();
-          mins = (log.totalMinutes || 0) + Math.max(0, Math.round((now.getTime() - startMs) / 60000));
-        } else {
-          mins = log.totalMinutes || 0;
-        }
-      }
-
-      if (mins > 0 || log?.isCheckedIn) {
+      if (mins > 0 || isRowActiveToday) {
         presentCount++;
       }
 
@@ -292,22 +296,16 @@ export const WeeklyHeatmapChart: React.FC<WeeklyHeatmapChartProps> = ({
                   let staff7DayMinutes = 0;
                   let presentDays = 0;
 
+                  const staffNorm = (staff.id || '').trim().toLowerCase();
                   const cells = last7Days.map((day) => {
                     const log = day.isToday
-                      ? findActiveOrTodayLog(attendanceLogs, staff.id, todayStr)
-                      : attendanceLogs.find((a) => a.empId === staff.id && a.date === day.dateStr);
+                      ? findActiveOrTodayLog(canonicalLogs, staff.id, todayStr)
+                      : canonicalLogs.find(
+                          (a) => (a.empId || '').trim().toLowerCase() === staffNorm && a.date === day.dateStr
+                        );
                     const isToday = day.isToday;
-                    const isCheckedIn = Boolean(isToday && log?.isCheckedIn);
-                    let minutes = 0;
-
-                    if (log) {
-                      if (isCheckedIn) {
-                        const startMs = log.checkInTimestamp || now.getTime();
-                        minutes = (log.totalMinutes || 0) + Math.max(0, Math.round((now.getTime() - startMs) / 60000));
-                      } else {
-                        minutes = log.totalMinutes || 0;
-                      }
-                    }
+                    const isCheckedIn = Boolean(isToday && isAttendanceRowActive(log));
+                    const minutes = log ? computeShiftMinutes(log, now.getTime()) : 0;
 
                     if (minutes > 0 || isCheckedIn) {
                       presentDays++;

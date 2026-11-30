@@ -1,11 +1,13 @@
 import React from 'react';
 import { AttendanceLog, AttendanceMetaStore, Deliverable, User, WorkLocationStore } from '../../types.ts';
 import {
+  dedupeAttendanceByEmpDate,
   findActiveOrTodayLog,
   formatSessionLabel,
   getDayAttendanceMeta,
   getTodayDateString,
-  getWorkLocationForDate
+  getWorkLocationForDate,
+  isAttendanceRowActive
 } from '../../utils/storage.ts';
 
 interface InspectModalProps {
@@ -41,7 +43,7 @@ export const InspectModal: React.FC<InspectModalProps> = ({
   const staffTasks = deliverables.filter(
     (d) => (d.empId || '').trim().toLowerCase() === userNormId
   );
-  const staffLogs = attendanceLogs
+  const staffLogs = dedupeAttendanceByEmpDate(attendanceLogs)
     .filter((a) => (a.empId || '').trim().toLowerCase() === userNormId)
     .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
     .slice(0, 5);
@@ -170,8 +172,8 @@ export const InspectModal: React.FC<InspectModalProps> = ({
                     const isSysLogout = Boolean(rowMeta?.systemLogout && !log.isCheckedIn);
 
                     let timeTxt = null;
-                    if (log.isCheckedIn) {
-                      timeTxt = <span className="text-amber-600 font-bold">In Progress</span>;
+                    if (isAttendanceRowActive(log)) {
+                      timeTxt = <span className="text-emerald-600 font-bold">On duty</span>;
                     } else if (log.totalMinutes > 0) {
                       const hrs = Math.floor(log.totalMinutes / 60);
                       const mins = log.totalMinutes % 60;
