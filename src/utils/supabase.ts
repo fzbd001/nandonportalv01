@@ -956,6 +956,11 @@ export async function fetchChatMessagesFromSupabase(
       }
 
       lastError = error?.message || error?.code || lastError;
+      const errCode = String(error?.code || '');
+      // Do not retry permanent schema/RLS errors (e.g. table not created yet or permission denied)
+      if (errCode === 'PGRST205' || errCode === '42P01' || errCode === '42501') {
+        break;
+      }
     } catch (err: unknown) {
       lastError = err instanceof Error ? err.message : String(err);
     }

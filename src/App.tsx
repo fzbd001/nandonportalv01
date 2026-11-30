@@ -800,14 +800,14 @@ export default function App() {
       runCloudSync(false);
     };
 
-    // 20s + small per-tab jitter (sequential 1-query-at-a-time) so Boss sees live updates reliably without stressing DB pool
-    const jitterMs = Math.floor(Math.random() * 4000);
+    // 60s + small per-tab jitter fallback (Supabase Realtime postgres_changes handles live updates instantaneously)
+    const jitterMs = Math.floor(Math.random() * 6000);
     const interval = setInterval(() => {
       checkDateRollover();
       if (document.visibilityState === 'visible') {
         runCloudSync(false);
       }
-    }, 20000 + jitterMs);
+    }, 60000 + jitterMs);
 
     const onFocusSync = () => syncIfNeeded(8000);
     const onOnlineSync = () => {
@@ -2397,7 +2397,7 @@ export default function App() {
           }
         })
         .catch(() => {});
-    }, 10000);
+    }, 30000);
 
     return () => window.clearInterval(chatPoll);
   }, [isChatModalOpen, currentUser?.id]);
